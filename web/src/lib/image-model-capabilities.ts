@@ -6,6 +6,12 @@ export const imageResolutionOptions = [
     { value: "4k", label: "4K" },
 ] as const;
 
+export const imageQualityOptions = [
+    { value: "low", label: "低" },
+    { value: "medium", label: "中" },
+    { value: "high", label: "高" },
+] as const;
+
 export const imageAspectRatioOptions = [
     { value: "16:9", label: "横屏", width: 16, height: 9 },
     { value: "9:16", label: "竖屏", width: 9, height: 16 },
@@ -80,10 +86,15 @@ export function resolveImageModelCapabilities(model: string): ImageModelCapabili
     return GENERIC_CAPABILITIES;
 }
 
+export function readImageResolutionPreference(value: string | undefined) {
+    const legacyResolution = ({ low: "1k", medium: "2k", high: "4k" } as Record<string, ImageResolution>)[String(value || "").trim().toLowerCase()] || value;
+    return imageResolutionOptions.find((option) => option.value === legacyResolution)?.value;
+}
+
 export function normalizeImageResolution(value: string | undefined, model: string): ImageResolution {
     const capabilities = resolveImageModelCapabilities(model);
-    const legacyResolution = ({ low: "1k", medium: "2k", high: "4k" } as Record<string, ImageResolution>)[String(value || "").trim().toLowerCase()] || value;
-    return capabilities.supportedResolutions.includes(legacyResolution as ImageResolution) ? legacyResolution as ImageResolution : capabilities.defaultResolution;
+    const preference = readImageResolutionPreference(value);
+    return preference && capabilities.supportedResolutions.includes(preference) ? preference : capabilities.defaultResolution;
 }
 
 export function normalizeImageAspectRatio(value: string, model: string, resolution: ImageResolution): ImageAspectRatio {
@@ -111,10 +122,13 @@ export function imageModelSupportsQuality(model: string) {
     return resolveImageModelCapabilities(model).supportsQuality;
 }
 
-export function normalizeImageQuality(value: string | undefined, model: string) {
-    if (!imageModelSupportsQuality(model)) return undefined;
+export function normalizeImageQualityPreference(value: string | undefined) {
     const quality = String(value || "").trim().toLowerCase();
-    return ["low", "medium", "high"].includes(quality) ? quality : "medium";
+    return imageQualityOptions.find((option) => option.value === quality)?.value || "medium";
+}
+
+export function normalizeImageQuality(value: string | undefined, model: string) {
+    return imageModelSupportsQuality(model) ? normalizeImageQualityPreference(value) : undefined;
 }
 
 function aspectRatioValue(value: ImageAspectRatio) {

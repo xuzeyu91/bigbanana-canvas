@@ -2,9 +2,10 @@ import { create } from "zustand";
 import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
 
 import { nanoid } from "nanoid";
-import { localForageStorage } from "@/lib/localforage-storage";
+import { appStateStorage } from "@/lib/localforage-storage";
 import type { CanvasBackgroundMode } from "@/lib/canvas-theme";
 import type { CanvasAssistantSession, CanvasConnection, CanvasNodeData, ViewportTransform } from "../types";
+import { createCanvasSaveQueue } from "../utils/canvas-save-queue";
 
 export type CanvasProject = {
     id: string;
@@ -27,6 +28,8 @@ export type CanvasDeletedProject = {
 
 type CanvasStore = {
     hydrated: boolean;
+    loadFailed: boolean;
+    saveFailed: boolean;
     projects: CanvasProject[];
     deletedProjects: CanvasDeletedProject[];
     createProject: (title?: string) => string;
@@ -41,37 +44,54 @@ type CanvasStore = {
 const initialViewport: ViewportTransform = { x: 0, y: 0, k: 1 };
 const CANVAS_STORE_KEY = "infinite-canvas:canvas_store";
 type PersistedCanvasState = Pick<CanvasStore, "projects" | "deletedProjects">;
-let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let queuedPersistState: PersistedCanvasState | null = null;
 
-const canvasStorage: PersistStorage<CanvasStore> = {
+function warnBeforeLeaving(event: BeforeUnloadEvent) {
+    event.preventDefault();
+    event.returnValue = "";
+}
+
+const canvasSaveQueue = createCanvasSaveQueue<StorageValue<PersistedCanvasState>>(
+    async (value) => {
+        await appStateStorage.setItem(CANVAS_STORE_KEY, JSON.stringify(value));
+    },
+    (result) => {
+        if (result.ok) window.removeEventListener("beforeunload", warnBeforeLeaving);
+        else console.error("[canvas] 本地保存失败", result.error);
+        const saveFailed = !result.ok;
+        if (useCanvasStore.getState().saveFailed !== saveFailed) useCanvasStore.setState({ saveFailed });
+    },
+);
+
+export const flushCanvasSave = canvasSaveQueue.flush;
+
+const canvasStorage: PersistStorage<PersistedCanvasState> = {
     getItem: async (name) => {
-        const value = await localForageStorage.getItem(name);
-        if (!value) return null;
-        const parsed = JSON.parse(value) as StorageValue<CanvasStore>;
-        const state = parsed.state as PersistedCanvasState;
-        if (!Array.isArray(state.deletedProjects)) state.deletedProjects = [];
-        parsed.state = state as StorageValue<CanvasStore>["state"];
-        queuedPersistState = state;
+        if (typeof window === "undefined") return null;
+        const value = await appStateStorage.getItem<string>(name);
+        if (value === null) return null;
+        const parsed = JSON.parse(value) as StorageValue<PersistedCanvasState>;
+        if (!Array.isArray(parsed.state?.projects)) throw new Error("本地画布数据格式不正确");
+        if (!Array.isArray(parsed.state.deletedProjects)) parsed.state.deletedProjects = [];
         return parsed;
     },
-    setItem: (name, value) => {
-        const nextState = value.state as PersistedCanvasState;
-        if (queuedPersistState && queuedPersistState.projects === nextState.projects && queuedPersistState.deletedProjects === nextState.deletedProjects) return;
+    setItem: (_name, value) => {
+        if (typeof window === "undefined" || !useCanvasStore.getState().hydrated) return;
+        const nextState = value.state;
+        if (queuedPersistState?.projects === nextState.projects && queuedPersistState.deletedProjects === nextState.deletedProjects) return;
         queuedPersistState = nextState;
-        if (saveTimer) clearTimeout(saveTimer);
-        saveTimer = setTimeout(() => {
-            saveTimer = null;
-            void localForageStorage.setItem(name, JSON.stringify(value));
-        }, 400);
+        window.addEventListener("beforeunload", warnBeforeLeaving);
+        canvasSaveQueue.enqueue(value);
     },
-    removeItem: (name) => localForageStorage.removeItem(name),
+    removeItem: (name) => appStateStorage.removeItem(name),
 };
 
 export const useCanvasStore = create<CanvasStore>()(
-    persist(
+    persist<CanvasStore, [], [], PersistedCanvasState>(
         (set, get) => ({
             hydrated: false,
+            loadFailed: false,
+            saveFailed: false,
             projects: [],
             deletedProjects: [],
             createProject: (title = "未命名画布") => {
@@ -135,13 +155,15 @@ export const useCanvasStore = create<CanvasStore>()(
         {
             name: CANVAS_STORE_KEY,
             storage: canvasStorage,
-            partialize: (state) =>
-                ({
-                    projects: state.projects,
-                    deletedProjects: state.deletedProjects,
-                }) as StorageValue<CanvasStore>["state"],
-            onRehydrateStorage: () => () => {
-                useCanvasStore.setState({ hydrated: true });
+            partialize: (state) => ({ projects: state.projects, deletedProjects: state.deletedProjects }),
+            onRehydrateStorage: () => (state, error) => {
+                if (!state) {
+                    console.error("[canvas] 本地读取失败", error);
+                    useCanvasStore.setState({ loadFailed: true });
+                    return;
+                }
+                queuedPersistState = { projects: state.projects, deletedProjects: state.deletedProjects };
+                useCanvasStore.setState({ hydrated: true, loadFailed: false });
             },
         },
     ),

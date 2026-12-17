@@ -373,7 +373,14 @@ function InfiniteCanvasPage() {
     const [openingBatchIds, setOpeningBatchIds] = useState<Set<string>>(new Set());
     const [isNodeDragging, setIsNodeDragging] = useState(false);
     const [resizingNodeId, setResizingNodeId] = useState<string | null>(null);
-    const [nodeListOpen, setNodeListOpen] = useState(false);
+    const [nodeListOpen, setNodeListOpen] = useState(() => {
+        try {
+            return window.localStorage.getItem("canvas-node-list-open") === "1";
+        } catch (error) {
+            console.warn("[canvas] 读取元素列表开关失败", error);
+            return false;
+        }
+    });
     const [newNodeMenu, setNewNodeMenu] = useState<{ position: Position } | null>(null);
 
     const nodesRef = useRef(nodes);
@@ -643,17 +650,9 @@ function InfiniteCanvasPage() {
 
     useEffect(() => {
         try {
-            setNodeListOpen(window.localStorage.getItem("canvas-node-list-open") === "1");
-        } catch {
-            // 忽略隐私模式下的本地存储异常
-        }
-    }, []);
-
-    useEffect(() => {
-        try {
             window.localStorage.setItem("canvas-node-list-open", nodeListOpen ? "1" : "0");
-        } catch {
-            // 忽略隐私模式下的本地存储异常
+        } catch (error) {
+            console.warn("[canvas] 保存元素列表开关失败", error);
         }
     }, [nodeListOpen]);
 
@@ -3477,7 +3476,7 @@ function InfiniteCanvasPage() {
                 {angleNode?.metadata?.content ? <CanvasNodeAngleDialog dataUrl={angleNode.metadata.content} open={Boolean(angleNode)} onClose={() => setAngleNodeId(null)} onConfirm={(params) => void generateAngleNode(angleNode!, params)} /> : null}
 
                 <Modal
-                    title="图片详情"
+                    title={previewNode?.type === CanvasNodeType.Video ? "视频预览" : "图片详情"}
                     open={Boolean(previewNode?.metadata?.content)}
                     centered
                     onCancel={() => setPreviewNodeId(null)}
@@ -3486,11 +3485,18 @@ function InfiniteCanvasPage() {
                     styles={{ body: { padding: 0, display: "flex", justifyContent: "center", alignItems: "center", maxHeight: "80vh" } }}
                 >
                     {previewNode?.metadata?.content ? (
-                        <img
-                            src={previewNode.metadata.content}
-                            alt={previewNode.title || "图片"}
-                            style={{ maxWidth: "100%", maxHeight: "80vh", objectFit: "contain" }}
-                        />
+                        previewNode.type === CanvasNodeType.Video ? (
+                            <video
+                                src={previewNode.metadata.content}
+                                controls
+                                playsInline
+                                aria-label={previewNode.title || "视频"}
+                                className="max-h-[80vh] max-w-full object-contain"
+                                onError={() => message.warning("无法播放该视频，请确认文件完整且格式受浏览器支持。")}
+                            />
+                        ) : (
+                            <img src={previewNode.metadata.content} alt={previewNode.title || "图片"} className="max-h-[80vh] max-w-full object-contain" />
+                        )
                     ) : null}
                 </Modal>
 

@@ -9,13 +9,17 @@ import { CanvasNodeType, type CanvasNodeData } from "../types";
 
 export async function exportCanvasProjects(projects: CanvasProject[], fileName = "BigBanana Canvas") {
     const zipFiles: { name: string; data: BlobPart }[] = [];
+    let missingMedia = 0;
     const exportedProjects = await Promise.all(
         projects.map(async (project) => {
             const files: CanvasExportAsset[] = [];
             await Promise.all(
                 collectStorageKeys(project).map(async (storageKey) => {
                     const blob = storageKey.startsWith("image:") ? await getImageBlob(storageKey) : await getMediaBlob(storageKey);
-                    if (!blob) return;
+                    if (!blob) {
+                        missingMedia += 1;
+                        return;
+                    }
                     const path = `projects/${project.id}/files/${safeFileName(storageKey)}.${fileExtension(blob.type, storageKey)}`;
                     files.push({ storageKey, path, mimeType: blob.type || "application/octet-stream", bytes: blob.size });
                     zipFiles.push({ name: path, data: blob });
@@ -28,6 +32,7 @@ export async function exportCanvasProjects(projects: CanvasProject[], fileName =
     const data: CanvasExportFile = { app: "infinite-canvas", version: 3, exportedAt: new Date().toISOString(), projects: exportedProjects };
     const zip = await createZip([{ name: "projects.json", data: JSON.stringify(data, null, 2) }, ...zipFiles]);
     saveAs(zip, `${safeFileName(fileName)}.zip`);
+    return { missingMedia };
 }
 
 export async function exportCanvasNodes(nodes: CanvasNodeData[], fileName = "画布元素") {

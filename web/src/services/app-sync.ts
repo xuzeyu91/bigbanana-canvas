@@ -7,7 +7,7 @@ import type { Asset } from "@/stores/use-asset-store";
 import { useAssetStore } from "@/stores/use-asset-store";
 import type { WebdavSyncConfig } from "@/stores/use-config-store";
 import type { CanvasDeletedProject, CanvasProject } from "@/app/(user)/canvas/stores/use-canvas-store";
-import { useCanvasStore } from "@/app/(user)/canvas/stores/use-canvas-store";
+import { flushCanvasSave, useCanvasStore } from "@/app/(user)/canvas/stores/use-canvas-store";
 
 export type AppSyncDomainKey = "canvas" | "assets";
 type DomainKey = AppSyncDomainKey;
@@ -87,7 +87,10 @@ export async function syncAppDataToWebdav(config: WebdavSyncConfig, onProgress?:
                 return { projects, deleted: deletedProjects };
             },
             mergeData: mergeCanvasData,
-            applyData: async (data) => useCanvasStore.getState().replaceProjects(data.projects, data.deleted),
+            applyData: async (data) => {
+                useCanvasStore.getState().replaceProjects(data.projects, data.deleted);
+                if (!(await flushCanvasSave())) throw new Error("无法保存同步后的本地画布，请检查浏览器存储空间");
+            },
         }),
         syncDomain<AssetDomainData>(config, onProgress, {
             key: "assets",
@@ -341,13 +344,17 @@ function fileExtension(mimeType: string, storageKey: string) {
     return storageKey.startsWith("image:") ? "png" : "bin";
 }
 
-function waitForHydration<T extends { hydrated: boolean }>(store: { getState: () => T; subscribe: (listener: (state: T) => void) => () => void }) {
-    if (store.getState().hydrated) return Promise.resolve();
-    return new Promise<void>((resolve) => {
+function waitForHydration<T extends { hydrated: boolean; loadFailed?: boolean }>(store: { getState: () => T; subscribe: (listener: (state: T) => void) => () => void }) {
+    const state = store.getState();
+    if (state.hydrated) return Promise.resolve();
+    const readError = () => new Error("无法读取本地画布，请在画布页重试读取后再同步");
+    if (state.loadFailed) return Promise.reject(readError());
+    return new Promise<void>((resolve, reject) => {
         const unsubscribe = store.subscribe((state) => {
-            if (!state.hydrated) return;
+            if (!state.hydrated && !state.loadFailed) return;
             unsubscribe();
-            resolve();
+            if (state.loadFailed) reject(readError());
+            else resolve();
         });
     });
 }

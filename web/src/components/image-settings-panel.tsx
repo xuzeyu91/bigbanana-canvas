@@ -4,14 +4,8 @@ import { type ReactNode } from "react";
 import { ConfigProvider, Switch } from "antd";
 
 import { type CanvasTheme } from "@/lib/canvas-theme";
-import { imageAspectRatioOptions, imageModelSupportsQuality, imageResolutionOptions, normalizeImageAspectRatio, normalizeImageQuality, normalizeImageResolution, resolveImageModelCapabilities, resolveImageOutputSize } from "@/lib/image-model-capabilities";
+import { imageAspectRatioOptions, imageModelSupportsQuality, imageQualityOptions, imageResolutionOptions, normalizeImageAspectRatio, normalizeImageQuality, normalizeImageResolution, resolveImageModelCapabilities, resolveImageOutputSize } from "@/lib/image-model-capabilities";
 import type { AiConfig } from "@/stores/use-config-store";
-
-const qualityOptions = [
-    { value: "low", label: "低" },
-    { value: "medium", label: "中" },
-    { value: "high", label: "高" },
-];
 
 type ImageSettingsPanelProps = {
     config: AiConfig;
@@ -49,7 +43,7 @@ export function ImageSettingsPanel({ config, onConfigChange, theme, showTitle = 
                     <div className="space-y-2.5">
                         <SettingTitle color={theme.node.muted}>质量</SettingTitle>
                         <div className="grid grid-cols-3 gap-2.5">
-                            {qualityOptions.map((item) => (
+                            {imageQualityOptions.map((item) => (
                                 <OptionPill key={item.value} selected={quality === item.value} theme={theme} onClick={() => onConfigChange("quality", item.value)}>
                                     {item.label}
                                 </OptionPill>
@@ -128,7 +122,7 @@ export function ImageSettingsTheme({ theme, children }: { theme: CanvasTheme; ch
 
 export function imageQualityLabel(value: string, model = "") {
     const quality = normalizeImageQuality(value, model);
-    return ({ high: "高", medium: "中", low: "低" } as Record<string, string>)[quality || ""] || "";
+    return imageQualityOptions.find((item) => item.value === quality)?.label || "";
 }
 
 export function imageResolutionLabel(value: string, model = "") {

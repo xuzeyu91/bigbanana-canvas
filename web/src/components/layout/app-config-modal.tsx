@@ -11,8 +11,9 @@ import { ConfigLocalStorage } from "@/components/layout/config-local-storage";
 import { syncAppDataToWebdav, type AppSyncDomainKey, type AppSyncProgressEvent } from "@/services/app-sync";
 import { testWebdavConnection, WEBDAV_MANIFEST_FILE_NAME } from "@/services/webdav-sync";
 import { audioFormatOptions, audioVoiceOptions, normalizeAudioSpeedValue } from "@/lib/audio-generation";
+import { imageQualityOptions, imageResolutionOptions, normalizeImageQualityPreference, readImageResolutionPreference } from "@/lib/image-model-capabilities";
 import { createPreferenceFile, parsePreferenceFile } from "@/services/config-file";
-import { ANTSK_BASE_URL, ANTSK_UPSTREAM_BASE_URL, defaultBaseUrlForApiFormat, filterModelsByCapability, modelOptionLabel, modelOptionsFromChannels, modelSelectionError, normalizeModelOptionValue, useConfigStore, type AiConfig, type ApiCallFormat, type ModelCapability, type ModelChannel } from "@/stores/use-config-store";
+import { ANTSK_BASE_URL, ANTSK_UPSTREAM_BASE_URL, defaultBaseUrlForApiFormat, defaultConfig, filterModelsByCapability, modelOptionLabel, modelOptionsFromChannels, modelSelectionError, normalizeModelOptionValue, useConfigStore, type AiConfig, type ApiCallFormat, type ModelCapability, type ModelChannel } from "@/stores/use-config-store";
 
 type ModelGroup = {
     capability: ModelCapability;
@@ -343,7 +344,13 @@ export function AppConfigModal() {
                         label: "生成偏好",
                         children: (
                             <Form layout="vertical" requiredMark={false}>
-                                <div className="grid gap-4 md:grid-cols-4">
+                                <div className="grid gap-x-4 md:grid-cols-3">
+                                    <Form.Item label="默认生图分辨率" htmlFor="default-image-resolution" extra="节点未单独设置时使用；不支持的档位按模型默认值处理。" className="mb-4">
+                                        <Select id="default-image-resolution" virtual={false} value={readImageResolutionPreference(config.imageResolution) ?? defaultConfig.imageResolution} options={[...imageResolutionOptions]} onChange={(value) => updateConfig("imageResolution", value)} />
+                                    </Form.Item>
+                                    <Form.Item label="默认生图质量" htmlFor="default-image-quality" extra="仅对支持质量设置的模型生效。" className="mb-4">
+                                        <Select id="default-image-quality" virtual={false} value={normalizeImageQualityPreference(config.quality)} options={[...imageQualityOptions]} onChange={(value) => updateConfig("quality", value)} />
+                                    </Form.Item>
                                     <Form.Item label="画布默认生图张数" extra="新建画布生图和配置节点默认使用，单个节点仍可单独覆盖。" className="mb-4">
                                         <Input
                                             type="number"
@@ -354,6 +361,8 @@ export function AppConfigModal() {
                                             onBlur={(event) => updateConfig("canvasImageCount", normalizeImageCount(event.target.value))}
                                         />
                                     </Form.Item>
+                                </div>
+                                <div className="grid gap-x-4 md:grid-cols-3">
                                     <Form.Item label="默认音频声音" className="mb-4">
                                         <Select value={config.audioVoice} options={audioVoiceOptions} onChange={(value) => updateConfig("audioVoice", value)} />
                                     </Form.Item>

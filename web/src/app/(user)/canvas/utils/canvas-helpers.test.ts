@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { connectionsForCopy, inboundConnectionsForDuplicate, remapCopiedConnections } from "./canvas-connections.ts";
+import { createCanvasSaveQueue } from "./canvas-save-queue.ts";
 import { fitCanvasBounds, fitCanvasNodeBounds } from "./canvas-viewport.ts";
 import { resolveVideoFrameTime } from "./canvas-video-frame.ts";
 import { isComposingKeyboardEvent } from "../../../../lib/keyboard-event.ts";
@@ -95,4 +96,56 @@ test("生成偏好导入会拒绝非法结构", () => {
     assert.throws(() => parsePreferenceFile({ preferences: { quality: {} } }), /文本或数字/);
     assert.throws(() => parsePreferenceFile({ preferences: { autoFocusOnSelect: "yes" } }), /true 或 false/);
     assert.throws(() => parsePreferenceFile({ preferences: { unknown: "x" } }), /没有可导入/);
+});
+
+test("本地保存失败会报告错误，重试成功写入最新的修改", async () => {
+    const quotaError = new DOMException("Storage is full", "QuotaExceededError");
+    const reports: unknown[] = [];
+    let quotaExceeded = true;
+    let savedTitle = "已保存的标题";
+    const queue = createCanvasSaveQueue(
+        async (snapshot: { title: string }) => {
+            if (quotaExceeded) throw quotaError;
+            savedTitle = snapshot.title;
+        },
+        (result) => reports.push(result),
+    );
+
+    queue.enqueue({ title: "保存失败的编辑" });
+    assert.equal(await queue.flush(), false);
+    assert.equal(savedTitle, "已保存的标题");
+    assert.deepEqual(reports, [{ ok: false, error: quotaError }]);
+
+    queue.enqueue({ title: "失败后继续编辑" });
+    quotaExceeded = false;
+    assert.equal(await queue.flush(), true);
+    assert.equal(savedTitle, "失败后继续编辑");
+    assert.deepEqual(reports.at(-1), { ok: true });
+});
+
+test("写入尚未完成时继续编辑，保存按顺序且只再写最新快照", async () => {
+    const firstWrite = Promise.withResolvers<void>();
+    const canFinishWrite = Promise.withResolvers<void>();
+    const written: number[] = [];
+    const queue = createCanvasSaveQueue(
+        async (snapshot: { revision: number }) => {
+            if (snapshot.revision === 1) {
+                firstWrite.resolve();
+                await canFinishWrite.promise;
+            }
+            written.push(snapshot.revision);
+        },
+        () => {},
+    );
+
+    queue.enqueue({ revision: 1 });
+    const saving = queue.flush();
+    await firstWrite.promise;
+    queue.enqueue({ revision: 2 });
+    queue.enqueue({ revision: 3 });
+    const retry = queue.flush();
+    assert.deepEqual(written, []);
+    canFinishWrite.resolve();
+    assert.deepEqual(await Promise.all([saving, retry]), [true, true]);
+    assert.deepEqual(written, [1, 3]);
 });

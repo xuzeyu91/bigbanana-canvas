@@ -6,6 +6,8 @@ localforage.config({
     storeName: "app_state",
 });
 
+export { localforage as appStateStorage };
+
 export const localForageStorage: StateStorage = {
     getItem: async (name) => {
         if (typeof window === "undefined") return null;
