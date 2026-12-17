@@ -44,7 +44,6 @@ export interface NewApiSession {
     endpoint: string;
     userId: number;
     username: string;
-    accessToken: string;
     user?: NewApiUser;
 }
 
@@ -190,20 +189,26 @@ function buildQueryString(params: Record<string, string | number | undefined>) {
     return queryString ? `?${queryString}` : "";
 }
 
-function getStoredJson<T>(key: string): T | null {
-    if (typeof window === "undefined") return null;
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return null;
-    try {
-        return JSON.parse(raw) as T;
-    } catch {
-        return null;
+let sessionEpoch = 0;
+let expirationReported = false;
+const sessionExpiredListeners = new Set<() => void>();
+
+export class NewApiSessionExpiredError extends Error {
+    constructor() {
+        super("登录会话已失效，请重新登录");
     }
 }
 
-function setStoredJson(key: string, value: unknown) {
-    if (typeof window === "undefined") return;
-    window.localStorage.setItem(key, JSON.stringify(value));
+export function subscribeNewApiSessionExpired(listener: () => void) {
+    sessionExpiredListeners.add(listener);
+    return () => { sessionExpiredListeners.delete(listener); };
+}
+
+// Old clients cached the upstream auth response. Never read it back.
+try {
+    if (typeof window !== "undefined") window.localStorage.removeItem(NEW_API_SESSION_STORAGE_KEY);
+} catch {
+    // Login uses cookies, not browser storage.
 }
 
 function unwrapEnvelope<T>(payload: NewApiEnvelope<T>) {
@@ -214,6 +219,7 @@ function unwrapEnvelope<T>(payload: NewApiEnvelope<T>) {
 }
 
 async function proxyFetch<T>(path: string, init: RequestInit = {}) {
+    const epoch = sessionEpoch;
     const response = await fetch(path, {
         ...init,
         credentials: "include",
@@ -228,6 +234,15 @@ async function proxyFetch<T>(path: string, init: RequestInit = {}) {
         payload = (await response.json()) as T;
     } catch {
         payload = null;
+    }
+    if (epoch !== sessionEpoch) throw new NewApiSessionExpiredError();
+    if (response.status === 401 && (payload as { code?: string } | null)?.code === "NEW_API_SESSION_EXPIRED") {
+        clearNewApiSession();
+        if (!expirationReported) {
+            expirationReported = true;
+            for (const listener of sessionExpiredListeners) listener();
+        }
+        throw new NewApiSessionExpiredError();
     }
     if (!response.ok) {
         const message = payload && typeof payload === "object" && "message" in (payload as UnknownRecord) ? String((payload as UnknownRecord).message || "") : "";
@@ -244,18 +259,8 @@ function toSession(endpoint: string, user: NewApiUser) {
         endpoint: normalizeEndpoint(endpoint),
         userId: user.id,
         username: user.username,
-        accessToken: "",
         user,
     } satisfies NewApiSession;
-}
-
-function saveSession(session: NewApiSession | null) {
-    if (typeof window === "undefined") return;
-    if (!session) {
-        window.localStorage.removeItem(NEW_API_SESSION_STORAGE_KEY);
-        return;
-    }
-    setStoredJson(NEW_API_SESSION_STORAGE_KEY, session);
 }
 
 function normalizePayMethods(value: NewApiPayMethod[] | string | undefined) {
@@ -273,19 +278,8 @@ export function getNewApiEndpoint() {
     return normalizeEndpoint(DEFAULT_NEW_API_ENDPOINT);
 }
 
-export function getNewApiSession() {
-    const session = getStoredJson<NewApiSession>(NEW_API_SESSION_STORAGE_KEY);
-    if (!session) return null;
-    const endpoint = getNewApiEndpoint();
-    if (normalizeEndpoint(session.endpoint) !== endpoint) {
-        saveSession(null);
-        return null;
-    }
-    return { ...session, endpoint };
-}
-
 export function clearNewApiSession() {
-    saveSession(null);
+    sessionEpoch += 1;
 }
 
 export function ensureTokenKeyPrefix(key: string) {
@@ -335,14 +329,16 @@ export async function fetchNewApiStatus(endpoint = getNewApiEndpoint()) {
 
 export async function bootstrapNewApiSession(endpoint = getNewApiEndpoint()) {
     const payload = await proxyFetch<NewApiEnvelope<NewApiUser | null>>(`/api/new-api/session${buildQueryString({ endpoint })}`);
-    const user = payload.data;
-    if (!user) {
-        saveSession(null);
-        return null;
-    }
-    const session = toSession(endpoint, user);
-    saveSession(session);
-    return session;
+    const user = unwrapEnvelope(payload);
+    if (!user || !Number.isSafeInteger(user.id) || user.id <= 0) return null;
+    expirationReported = false;
+    return toSession(endpoint, user);
+}
+
+async function confirmNewApiLogin(endpoint: string): Promise<NewApiLoginResult> {
+    const session = await bootstrapNewApiSession(endpoint);
+    if (!session) throw new Error("无法建立登录会话，请重试或检查浏览器是否允许本站 Cookie");
+    return { requireTwoFactor: false, session, user: session.user };
 }
 
 export async function sendNewApiVerificationCode(email: string, endpoint = getNewApiEndpoint(), turnstile?: string) {
@@ -365,15 +361,15 @@ export async function registerNewApiUser(
 }
 
 export async function loginNewApiUser(input: { username: string; password: string; turnstile?: string }, endpoint = getNewApiEndpoint()): Promise<NewApiLoginResult> {
+    clearNewApiSession();
+    expirationReported = false;
     const payload = await proxyFetch<NewApiEnvelope<NewApiAuthUser>>("/api/new-api/session/login", {
         method: "POST",
         body: JSON.stringify({ endpoint, ...input }),
     });
     const authUser = unwrapEnvelope(payload);
     if (authUser.require_2fa) return { requireTwoFactor: true };
-    const session = toSession(endpoint, authUser as NewApiUser);
-    saveSession(session);
-    return { requireTwoFactor: false, session, user: authUser as NewApiUser };
+    return confirmNewApiLogin(endpoint);
 }
 
 export async function verifyNewApiTwoFactor(code: string, endpoint = getNewApiEndpoint()): Promise<NewApiLoginResult> {
@@ -381,25 +377,19 @@ export async function verifyNewApiTwoFactor(code: string, endpoint = getNewApiEn
         method: "POST",
         body: JSON.stringify({ endpoint, code }),
     });
-    const authUser = unwrapEnvelope(payload);
-    const session = toSession(endpoint, authUser as NewApiUser);
-    saveSession(session);
-    return { requireTwoFactor: false, session, user: authUser as NewApiUser };
+    unwrapEnvelope(payload);
+    return confirmNewApiLogin(endpoint);
 }
 
 export async function logoutNewApiUser() {
-    try {
-        await proxyFetch<NewApiEnvelope<null>>("/api/new-api/session/logout", { method: "POST" });
-    } finally {
-        saveSession(null);
-    }
+    clearNewApiSession();
+    const payload = await proxyFetch<NewApiEnvelope<null>>("/api/new-api/session/logout", { method: "POST" });
+    unwrapEnvelope(payload);
 }
 
-export async function getNewApiSelf(endpoint = getNewApiEndpoint()) {
+export async function getNewApiSelf() {
     const payload = await proxyFetch<NewApiEnvelope<NewApiUser>>("/api/new-api/self");
-    const user = unwrapEnvelope(payload);
-    saveSession(toSession(endpoint, user));
-    return user;
+    return unwrapEnvelope(payload);
 }
 
 export async function getNewApiTopupInfo() {

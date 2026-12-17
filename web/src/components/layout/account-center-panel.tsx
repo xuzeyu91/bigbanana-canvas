@@ -8,7 +8,6 @@ import { applyApiKeyToConfig } from "@/services/account-key-sync";
 import {
     bootstrapNewApiSession,
     buildDefaultTokenPayload,
-    clearNewApiSession,
     createNewApiToken,
     deleteNewApiToken,
     ensurePrimaryTokenKey,
@@ -26,6 +25,7 @@ import {
     getTopupMethods,
     loginNewApiUser,
     logoutNewApiUser,
+    NewApiSessionExpiredError,
     redeemNewApiCode,
     registerNewApiUser,
     requestNewApiAmount,
@@ -35,6 +35,7 @@ import {
     requestNewApiSubscriptionStripePay,
     sendNewApiVerificationCode,
     submitPaymentForm,
+    subscribeNewApiSessionExpired,
     toUnixTimestamp,
     updateNewApiSubscriptionPreference,
     updateNewApiTokenStatus,
@@ -287,7 +288,7 @@ export function AccountCenterPanel() {
             const user = await getNewApiSelf();
             setSession((current) => (current ? { ...current, user, username: user.username } : current));
         } catch (error) {
-            if (!silent) {
+            if (!silent && !(error instanceof NewApiSessionExpiredError)) {
                 message.error(error instanceof Error ? error.message : "刷新账户信息失败");
             }
             throw error;
@@ -303,7 +304,9 @@ export function AccountCenterPanel() {
                 setTokenPage(payload.page || page);
                 setTokenTotal(payload.total || 0);
             } catch (error) {
-                message.error(error instanceof Error ? error.message : "获取令牌列表失败");
+                if (!(error instanceof NewApiSessionExpiredError)) {
+                    message.error(error instanceof Error ? error.message : "获取令牌列表失败");
+                }
             } finally {
                 setTokensLoading(false);
             }
@@ -325,7 +328,9 @@ export function AccountCenterPanel() {
                 return firstAmount === undefined ? "" : String(firstAmount);
             });
         } catch (error) {
-            message.error(error instanceof Error ? error.message : "获取充值配置失败");
+            if (!(error instanceof NewApiSessionExpiredError)) {
+                message.error(error instanceof Error ? error.message : "获取充值配置失败");
+            }
         } finally {
             setTopupLoading(false);
         }
@@ -391,7 +396,9 @@ export function AccountCenterPanel() {
                 setLogTotal(pageData.total || 0);
                 setLogStats(statData);
             } catch (error) {
-                message.error(error instanceof Error ? error.message : "获取日志失败");
+                if (!(error instanceof NewApiSessionExpiredError)) {
+                    message.error(error instanceof Error ? error.message : "获取日志失败");
+                }
             } finally {
                 setLogsLoading(false);
             }
@@ -410,6 +417,7 @@ export function AccountCenterPanel() {
                 }
                 return result.key;
             } catch (error) {
+                if (error instanceof NewApiSessionExpiredError) return undefined;
                 if (showToast) message.warning(error instanceof Error ? error.message : "自动同步 Key 失败，请手动在令牌列表中选择");
                 return "";
             } finally {
@@ -433,21 +441,27 @@ export function AccountCenterPanel() {
                 if (sessionResult.status === "fulfilled") {
                     setSession(sessionResult.value);
                     if (sessionResult.value) {
-                        await refreshProfile(true);
                         if (!projectApiKey.trim()) {
-                            await syncProjectKey(false);
+                            if (await syncProjectKey(false) === undefined) return;
                         }
                         await Promise.all([loadTokens(1), loadTopupInfo(), loadSubscriptionData()]);
                     }
-                } else {
-                    setSession(null);
+                } else if (!silent && !(sessionResult.reason instanceof NewApiSessionExpiredError)) {
+                    message.error(sessionResult.reason instanceof Error ? sessionResult.reason.message : "刷新账户信息失败");
                 }
             } finally {
                 setStatusLoading(false);
             }
         },
-        [loadSubscriptionData, loadTokens, loadTopupInfo, message, projectApiKey, refreshProfile, syncProjectKey],
+        [loadSubscriptionData, loadTokens, loadTopupInfo, message, projectApiKey, syncProjectKey],
     );
+
+    useEffect(() => subscribeNewApiSessionExpired(() => {
+        setSession(null);
+        setNeedsTwoFactor(false);
+        setLoginForm((current) => ({ ...current, password: "", twoFactorCode: "" }));
+        if (isConfigOpen) message.warning("登录会话已失效，请重新登录");
+    }), [isConfigOpen, message]);
 
     useEffect(() => {
         if (!isConfigOpen) return;
@@ -472,13 +486,13 @@ export function AccountCenterPanel() {
             setSession(nextSession);
             setNeedsTwoFactor(false);
             setActiveTab("tokens");
-            await refreshProfile(true);
             const synced = await syncProjectKey(false);
+            if (synced === undefined) return;
             if (synced) message.success("登录成功，账号 Key 已可直接使用");
             else message.warning("登录成功，但自动同步 Key 失败，请在令牌页手动同步");
             await Promise.all([loadTokens(1), loadTopupInfo(), loadSubscriptionData()]);
         },
-        [loadSubscriptionData, loadTokens, loadTopupInfo, message, refreshProfile, syncProjectKey],
+        [loadSubscriptionData, loadTokens, loadTopupInfo, message, syncProjectKey],
     );
 
     const handleLogin = useCallback(async () => {
@@ -500,7 +514,9 @@ export function AccountCenterPanel() {
             await handleLoginSuccess(result.session || null);
             setLoginForm((current) => ({ ...current, password: "" }));
         } catch (error) {
-            message.error(error instanceof Error ? error.message : "登录失败");
+            if (!(error instanceof NewApiSessionExpiredError)) {
+                message.error(error instanceof Error ? error.message : "登录失败");
+            }
         } finally {
             setAuthLoading(false);
             resetTurnstile();
@@ -508,6 +524,7 @@ export function AccountCenterPanel() {
     }, [authLoading, checkAuthVerification, handleLoginSuccess, loginForm.password, loginForm.username, message, resetTurnstile, status?.turnstile_check, turnstileToken, verificationLoading]);
 
     const handleVerifyTwoFactor = useCallback(async () => {
+        if (authLoading || statusLoading) return;
         if (!loginForm.twoFactorCode.trim()) {
             message.warning("请输入 2FA 验证码");
             return;
@@ -518,11 +535,13 @@ export function AccountCenterPanel() {
             await handleLoginSuccess(result.session || null);
             setLoginForm((current) => ({ ...current, twoFactorCode: "", password: "" }));
         } catch (error) {
-            message.error(error instanceof Error ? error.message : "2FA 验证失败");
+            if (!(error instanceof NewApiSessionExpiredError)) {
+                message.error(error instanceof Error ? error.message : "2FA 验证失败");
+            }
         } finally {
             setAuthLoading(false);
         }
-    }, [handleLoginSuccess, loginForm.twoFactorCode, message]);
+    }, [authLoading, handleLoginSuccess, loginForm.twoFactorCode, message, statusLoading]);
 
     const handleRegister = useCallback(async () => {
         if (authLoading || verificationLoading) return;
@@ -589,7 +608,10 @@ export function AccountCenterPanel() {
         setAuthLoading(true);
         try {
             await logoutNewApiUser();
-            clearNewApiSession();
+            message.success("已退出登录");
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "退出登录失败");
+        } finally {
             setSession(null);
             setNeedsTwoFactor(false);
             setTokens([]);
@@ -598,10 +620,6 @@ export function AccountCenterPanel() {
             setSubscriptionPlans([]);
             setSubscriptionSelf(null);
             setBillingPreference("balance_first");
-            message.success("已退出登录");
-        } catch (error) {
-            message.error(error instanceof Error ? error.message : "退出登录失败");
-        } finally {
             setAuthLoading(false);
         }
     }, [message]);
@@ -868,7 +886,7 @@ export function AccountCenterPanel() {
                         <div className="text-sm text-stone-500">
                             {statusLoading ? "正在连接账号系统..." : status ? "账号系统已连接" : "未能获取账号系统状态"}
                         </div>
-                        <Button size="small" icon={<RefreshCw className="size-3.5" />} loading={statusLoading} onClick={() => void loadStatusAndSession(false)}>
+                        <Button size="small" icon={<RefreshCw className="size-3.5" />} loading={statusLoading} disabled={authLoading} onClick={() => void loadStatusAndSession(false)}>
                             刷新
                         </Button>
                     </div>

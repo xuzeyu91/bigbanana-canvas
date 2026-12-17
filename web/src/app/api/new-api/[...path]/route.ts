@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import type { NextRequest } from "next/server";
+import { callNewApi, requestDashboard, revokeDashboardSession, startDashboardSession, verifyDashboardSession } from "../../../../lib/newApiDashboardAuth.mjs";
+import type { DashboardSession } from "../../../../lib/newApiDashboardAuth.mjs";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -14,18 +16,7 @@ type NewApiEnvelope<T = unknown> = {
     url?: string;
 };
 
-type SessionUser = {
-    id?: number;
-    [key: string]: unknown;
-};
-
-type ProxySession = {
-    endpoint: string;
-    upstreamJar: Record<string, string>;
-    user: SessionUser | null;
-    pendingTwoFactor: boolean;
-    expiresAt: number;
-};
+type ProxySession = DashboardSession & { expiresAt: number };
 
 type LocalSessionResult = {
     sessionId: string;
@@ -90,7 +81,9 @@ function buildQueryString(params: Record<string, string | number | undefined | n
 }
 
 function jsonResponse(status: number, payload: NewApiEnvelope<unknown> | UnknownRecord, headers?: HeadersInit) {
-    return Response.json(payload, { status, headers });
+    const responseHeaders = new Headers(headers);
+    responseHeaders.set("Cache-Control", "no-store");
+    return Response.json(payload, { status, headers: responseHeaders });
 }
 
 async function readBody(request: NextRequest) {
@@ -153,33 +146,6 @@ function appendSetCookie(headers: Headers, cookieValue: string) {
     headers.append("set-cookie", cookieValue);
 }
 
-function parseSetCookieLines(response: Response) {
-    const responseHeaders = response.headers as Headers & { getSetCookie?: () => string[] };
-    if (typeof responseHeaders.getSetCookie === "function") return responseHeaders.getSetCookie();
-    const raw = response.headers.get("set-cookie");
-    return raw ? [raw] : [];
-}
-
-function mergeSetCookieIntoJar(jar: Record<string, string>, response: Response) {
-    parseSetCookieLines(response).forEach((line) => {
-        const firstPart = String(line).split(";", 1)[0]?.trim();
-        if (!firstPart) return;
-        const separatorIndex = firstPart.indexOf("=");
-        if (separatorIndex <= 0) return;
-        const key = firstPart.slice(0, separatorIndex).trim();
-        const value = firstPart.slice(separatorIndex + 1).trim();
-        if (!key) return;
-        jar[key] = value;
-    });
-}
-
-function cookieJarToHeader(jar: Record<string, string>) {
-    return Object.entries(jar)
-        .filter(([key, value]) => key && value)
-        .map(([key, value]) => `${key}=${value}`)
-        .join("; ");
-}
-
 function cleanupExpiredSessions() {
     const now = Date.now();
     const store = getSessionStore();
@@ -209,20 +175,12 @@ function saveLocalSession(session: Omit<ProxySession, "expiresAt">) {
     return sessionId;
 }
 
-function updateLocalSession(sessionId: string, patch: Partial<ProxySession>) {
-    const store = getSessionStore();
-    const current = store.get(sessionId);
-    if (!current) return;
-    store.set(sessionId, {
-        ...current,
-        ...patch,
-        expiresAt: Date.now() + SESSION_TTL_SECONDS * 1000,
-    });
-}
-
 function destroyLocalSession(sessionId?: string) {
     if (!sessionId) return;
-    getSessionStore().delete(sessionId);
+    const store = getSessionStore();
+    const session = store.get(sessionId);
+    if (session) session.closed = true;
+    store.delete(sessionId);
 }
 
 async function parseUpstreamJson(response: Response) {
@@ -266,27 +224,6 @@ function normalizeUpstreamEnvelope(response: Response, payload: unknown): NewApi
         message: typeof payload === "string" && payload ? payload : `Upstream response error (HTTP ${response.status || 500})`,
         data: null,
     };
-}
-
-async function callNewApi(options: {
-    endpoint: string;
-    path: string;
-    method?: string;
-    body?: unknown;
-    jar?: Record<string, string>;
-    userId?: number;
-}) {
-    const headers = new Headers({ Accept: "application/json" });
-    if (options.body !== undefined) headers.set("Content-Type", "application/json");
-    const cookieHeader = cookieJarToHeader(options.jar || {});
-    if (cookieHeader) headers.set("Cookie", cookieHeader);
-    if (options.userId) headers.set("New-Api-User", String(options.userId));
-    return fetch(`${options.endpoint}${options.path}`, {
-        method: options.method || "GET",
-        headers,
-        body: options.body === undefined ? undefined : JSON.stringify(options.body),
-        redirect: "follow",
-    });
 }
 
 function getRequestEndpoint(request: NextRequest, body: UnknownRecord) {
@@ -345,36 +282,28 @@ async function proxyGatewayRequest(request: NextRequest) {
     });
 }
 
-async function proxyAuthed(
-    request: NextRequest,
-    upstreamPath: string,
-    options?: {
-        method?: string;
-        body?: unknown;
-    },
-) {
+const SESSION_EXPIRED = { success: false, code: "NEW_API_SESSION_EXPIRED", message: "登录会话已失效，请重新登录", data: null };
+const EMPTY_SESSION = { success: true, message: "", data: null };
+const readAccountPayload = async (response: Response) => normalizeUpstreamEnvelope(response, await parseUpstreamJson(response));
+
+function withNewSession(request: NextRequest, session: DashboardSession) {
+    destroyLocalSession(getLocalSession(request)?.sessionId);
+    const headers = new Headers();
+    appendSetCookie(headers, buildSessionCookie(request, saveLocalSession(session), SESSION_TTL_SECONDS));
+    return headers;
+}
+
+async function proxyAuthed(request: NextRequest, upstreamPath: string, options?: { method?: string; body?: unknown }) {
     const local = getLocalSession(request);
-    if (!local?.session?.user?.id) {
-        return jsonResponse(401, { success: false, message: "请先登录账号中心", data: null });
-    }
-    const userId = Number(local.session.user.id);
-    const response = await callNewApi({
-        endpoint: local.session.endpoint,
+    if (!local?.session.user) return jsonResponse(401, SESSION_EXPIRED);
+    const result = await requestDashboard(local.session, {
         path: upstreamPath,
         method: options?.method || request.method,
         body: options?.body,
-        jar: local.session.upstreamJar,
-        userId: Number.isFinite(userId) ? userId : undefined,
+        readPayload: readAccountPayload,
     });
-    mergeSetCookieIntoJar(local.session.upstreamJar, response);
-    updateLocalSession(local.sessionId, { upstreamJar: local.session.upstreamJar });
-    const payload = normalizeUpstreamEnvelope(response, await parseUpstreamJson(response));
-    const headers = new Headers();
-    if (!payload.success && [401, 403].includes(response.status)) {
-        destroyLocalSession(local.sessionId);
-        withClearedSessionCookie(request, headers);
-    }
-    return jsonResponse(response.status || 200, payload, headers);
+    if (result.payload.code === SESSION_EXPIRED.code) destroyLocalSession(local.sessionId);
+    return jsonResponse(result.status, result.payload);
 }
 
 async function handleRequest(request: NextRequest, pathSegments: string[] = []) {
@@ -428,98 +357,42 @@ async function handleRequest(request: NextRequest, pathSegments: string[] = []) 
     }
 
     if (pathname === "/session/login" && method === "POST") {
-        const endpoint = getRequestEndpoint(request, body);
-        const upstreamJar: Record<string, string> = {};
-        const response = await callNewApi({
-            endpoint,
-            path: `/api/user/login${buildQueryString({ turnstile: normalizeMaybeString(body.turnstile) })}`,
-            method: "POST",
-            body: {
-                username: normalizeMaybeString(body.username),
-                password: normalizeMaybeString(body.password),
-            },
-        });
-        mergeSetCookieIntoJar(upstreamJar, response);
-        const payload = normalizeUpstreamEnvelope(response, await parseUpstreamJson(response));
-        const headers = new Headers();
-        if (payload.success) {
-            const sessionId = saveLocalSession({
-                endpoint,
-                upstreamJar,
-                user: (payload.data as UnknownRecord)?.require_2fa ? null : (payload.data as SessionUser),
-                pendingTwoFactor: Boolean((payload.data as UnknownRecord)?.require_2fa),
-            });
-            appendSetCookie(headers, buildSessionCookie(request, sessionId, SESSION_TTL_SECONDS));
-        }
-        return jsonResponse(response.status || 200, payload, headers);
+        const result = await startDashboardSession(getRequestEndpoint(request, body), body);
+        return jsonResponse(result.status, result.payload, result.session ? withNewSession(request, result.session) : undefined);
     }
 
     if (pathname === "/session/2fa" && method === "POST") {
         const local = getLocalSession(request);
-        if (!local?.session) return jsonResponse(401, { success: false, message: "登录会话已失效，请重新登录", data: null });
-        const response = await callNewApi({
-            endpoint: local.session.endpoint,
-            path: "/api/user/login/2fa",
-            method: "POST",
-            body: { code: normalizeMaybeString(body.code) },
-            jar: local.session.upstreamJar,
-        });
-        mergeSetCookieIntoJar(local.session.upstreamJar, response);
-        const payload = normalizeUpstreamEnvelope(response, await parseUpstreamJson(response));
-        if (payload.success) {
-            updateLocalSession(local.sessionId, {
-                upstreamJar: local.session.upstreamJar,
-                user: payload.data as SessionUser,
-                pendingTwoFactor: false,
-            });
-        }
-        return jsonResponse(response.status || 200, payload);
+        if (!local?.session.pending) return jsonResponse(401, SESSION_EXPIRED);
+        const result = await verifyDashboardSession(local.session, body.code);
+        if (result.payload.code === SESSION_EXPIRED.code) destroyLocalSession(local.sessionId);
+        return jsonResponse(result.status, result.payload, result.session ? withNewSession(request, result.session) : undefined);
     }
 
     if (pathname === "/session" && method === "GET") {
         const local = getLocalSession(request);
-        if (!local?.session) return jsonResponse(200, { success: true, message: "", data: null });
-        const endpointInput = normalizeMaybeString(request.nextUrl.searchParams.get("endpoint"));
-        if (endpointInput) {
-            const endpoint = validateEndpoint(endpointInput);
-            if (endpoint !== local.session.endpoint) {
-                destroyLocalSession(local.sessionId);
-                return jsonResponse(200, { success: true, message: "", data: null }, withClearedSessionCookie(request));
-            }
-        }
-        const userId = Number(local.session.user?.id);
-        if (!Number.isFinite(userId) || userId <= 0) return jsonResponse(200, { success: true, message: "", data: null });
-        const response = await callNewApi({
-            endpoint: local.session.endpoint,
-            path: "/api/user/self",
-            jar: local.session.upstreamJar,
-            userId,
-        });
-        const payload = normalizeUpstreamEnvelope(response, await parseUpstreamJson(response));
-        if (!payload.success) {
+        if (!local?.session.user) return jsonResponse(200, EMPTY_SESSION);
+        const endpoint = normalizeMaybeString(request.nextUrl.searchParams.get("endpoint"));
+        if (endpoint && validateEndpoint(endpoint) !== local.session.endpoint) return jsonResponse(200, EMPTY_SESSION);
+        const result = await requestDashboard(local.session, { path: "/api/user/self", readPayload: readAccountPayload });
+        if (result.payload.code === SESSION_EXPIRED.code) {
             destroyLocalSession(local.sessionId);
-            return jsonResponse(200, { success: true, message: "", data: null }, withClearedSessionCookie(request));
+            return jsonResponse(200, EMPTY_SESSION);
         }
-        updateLocalSession(local.sessionId, { user: payload.data as SessionUser });
-        return jsonResponse(response.status || 200, payload);
+        return jsonResponse(result.status, result.payload);
     }
 
     if (pathname === "/session/logout" && method === "POST") {
         const local = getLocalSession(request);
-        if (local?.session) {
-            try {
-                await callNewApi({
-                    endpoint: local.session.endpoint,
-                    path: "/api/user/logout",
-                    method: "GET",
-                    jar: local.session.upstreamJar,
-                });
-            } catch {
-                // ignore upstream logout failure
-            }
-            destroyLocalSession(local.sessionId);
+        const headers = withClearedSessionCookie(request);
+        if (!local) return jsonResponse(200, EMPTY_SESSION, headers);
+        destroyLocalSession(local.sessionId);
+        try {
+            const result = await revokeDashboardSession(local.session);
+            return jsonResponse(result.status, result.payload, headers);
+        } catch {
+            return jsonResponse(502, { success: false, message: "本地已退出，但 New API 未确认撤销会话", data: null }, headers);
         }
-        return jsonResponse(200, { success: true, message: "", data: null }, withClearedSessionCookie(request));
     }
 
     if (pathname === "/self" && method === "GET") return proxyAuthed(request, "/api/user/self");
@@ -621,12 +494,12 @@ async function handleRequest(request: NextRequest, pathSegments: string[] = []) 
     return jsonResponse(404, { success: false, message: "未找到对应代理接口", data: null });
 }
 
-type RouteContext = { params: { path?: string[] } | Promise<{ path?: string[] }> };
+type RouteContext = { params: Promise<{ path: string[] }> };
 
 async function main(request: NextRequest, context: RouteContext) {
     try {
-        const params = await Promise.resolve(context.params);
-        return await handleRequest(request, params.path || []);
+        const { path } = await context.params;
+        return await handleRequest(request, path);
     } catch (error) {
         const message = error instanceof Error ? error.message : "代理服务异常";
         const status = /endpoint|EndPoint|私网|允许列表|http\/https/.test(message) ? 400 : 500;
