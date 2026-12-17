@@ -1,7 +1,7 @@
 import type { CSSProperties, MouseEvent as ReactMouseEvent, ReactNode, RefObject } from "react";
 import { useRef, useState } from "react";
 import { Button, Segmented, Switch } from "antd";
-import { CircleDot, Download, Eraser, Focus, FolderOpen, Grid2x2, Hand, Image as ImageIcon, Info, Moon, MousePointer2, Music2, Palette, Redo2, Settings2, Square, Sun, Trash2, Type, Undo2, Upload, Video } from "lucide-react";
+import { CircleDot, Download, Eraser, Focus, FolderOpen, Grid2x2, Group, Hand, Image as ImageIcon, Info, Moon, MousePointer2, Music2, Palette, Redo2, Settings2, Square, Sun, Trash2, Type, Undo2, Ungroup, Upload, Video } from "lucide-react";
 
 import { canvasThemes, type CanvasBackgroundMode, type CanvasColorTheme, type CanvasTheme } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
@@ -25,6 +25,8 @@ export function CanvasToolbar({
     onUpload,
     onExportSelected,
     onFocusSelected,
+    onGroupSelected,
+    onUngroupSelected,
     onDelete,
     onClear,
     onCanvasToolChange,
@@ -48,6 +50,8 @@ export function CanvasToolbar({
     onUpload: () => void;
     onExportSelected: () => void;
     onFocusSelected: () => void;
+    onGroupSelected?: () => void;
+    onUngroupSelected?: () => void;
     onDelete: () => void;
     onClear: () => void;
     onCanvasToolChange: (tool: CanvasTool) => void;
@@ -93,6 +97,16 @@ export function CanvasToolbar({
                     <Redo2 className="size-4.5" />
                 </ToolbarButton>
                 <Divider theme={theme} />
+                {onGroupSelected ? (
+                    <ToolbarButton id="tool-group" label="打组" hovered={hovered} hoverStyle={hoverStyle} wrapRef={wrapRef} onTipX={setTipX} onHover={setHovered} onClick={onGroupSelected}>
+                        <Group className="size-4.5" />
+                    </ToolbarButton>
+                ) : null}
+                {onUngroupSelected ? (
+                    <ToolbarButton id="tool-ungroup" label="解散选中分组" hovered={hovered} hoverStyle={hoverStyle} wrapRef={wrapRef} onTipX={setTipX} onHover={setHovered} onClick={onUngroupSelected}>
+                        <Ungroup className="size-4.5" />
+                    </ToolbarButton>
+                ) : null}
                 <ToolbarButton id="tool-text" label="文本" hovered={hovered} hoverStyle={hoverStyle} wrapRef={wrapRef} onTipX={setTipX} onHover={setHovered} onClick={onAddText}>
                     <Type className="size-4.5" />
                 </ToolbarButton>
@@ -309,6 +323,8 @@ function toolLabel(id: string) {
     if (id === "tool-upload") return "上传素材";
     if (id === "tool-assets") return "我的素材";
     if (id === "tool-style") return "画布外观";
+    if (id === "tool-group") return "打组";
+    if (id === "tool-ungroup") return "解散选中分组";
     if (id === "tool-focus") return "聚焦所选";
     if (id === "tool-export") return "导出选中元素";
     if (id === "tool-delete") return "删除选中";

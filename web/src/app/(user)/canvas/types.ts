@@ -94,6 +94,7 @@ export type CanvasNodeData = {
     position: Position;
     width: number;
     height: number;
+    visualGroupId?: string;
     metadata?: CanvasNodeMetadata;
 };
 

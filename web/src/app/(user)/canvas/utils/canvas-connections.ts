@@ -24,10 +24,3 @@ export function remapCopiedConnections(connections: CanvasConnection[], idMap: M
         ];
     });
 }
-
-/** 复制单个节点时，把它原有的入边接到新节点上。 */
-export function inboundConnectionsForDuplicate(connections: CanvasConnection[], sourceNodeId: string, targetNodeId: string, createId: ConnectionIdFactory = defaultConnectionId) {
-    return connections
-        .filter((connection) => connection.toNodeId === sourceNodeId)
-        .map((connection) => ({ ...connection, id: createId(), toNodeId: targetNodeId }));
-}

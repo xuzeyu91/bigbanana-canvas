@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { connectionsForCopy, inboundConnectionsForDuplicate, remapCopiedConnections } from "./canvas-connections.ts";
+import { connectionsForCopy, remapCopiedConnections } from "./canvas-connections.ts";
+import { assignCanvasVisualGroup, cloneCanvasNodes, collectCanvasVisualGroups, groupableCanvasSelection, withCanvasBatchChildren } from "./canvas-groups.ts";
 import { createCanvasSaveQueue } from "./canvas-save-queue.ts";
 import { fitCanvasBounds, fitCanvasNodeBounds } from "./canvas-viewport.ts";
 import { resolveVideoFrameTime } from "./canvas-video-frame.ts";
 import { isComposingKeyboardEvent } from "../../../../lib/keyboard-event.ts";
 import { createPreferenceFile, parsePreferenceFile } from "../../../../services/config-file.ts";
+import type { CanvasNodeData } from "../types";
 
 const connection = (id: string, fromNodeId: string, toNodeId: string) => ({ id, fromNodeId, toNodeId });
 
@@ -26,10 +28,57 @@ test("粘贴时只重映射指向复制节点的连线，外部来源保持原�
 
 test("复制单个节点会复制全部入边到新节点", () => {
     const connections = [connection("a", "source1", "node"), connection("b", "source2", "node"), connection("c", "node", "downstream")];
-    assert.deepEqual(inboundConnectionsForDuplicate(connections, "node", "copy", () => "new-id"), [
+    assert.deepEqual(remapCopiedConnections(connectionsForCopy(connections, new Set(["node"])), new Map([["node", "copy"]]), () => "new-id"), [
         { id: "new-id", fromNodeId: "source1", toNodeId: "copy" },
         { id: "new-id", fromNodeId: "source2", toNodeId: "copy" },
     ]);
+});
+
+const frameNode = (id: string, x: number, patch?: Partial<CanvasNodeData>): CanvasNodeData => ({
+    id, title: id, type: "image" as CanvasNodeData["type"], position: { x, y: 0 }, width: 100, height: 80, ...patch,
+});
+const indexNodes = (nodes: CanvasNodeData[]) => new Map(nodes.map((node) => [node.id, node]));
+
+test("打组不改变节点位置或镜头归属；批次按主图选择，解散仅解除布局关系", () => {
+    const root = frameNode("root", 0, { metadata: { isBatchRoot: true, batchChildIds: ["child"], shotId: "shot-1", resourceLocked: true } });
+    const child = frameNode("child", 240, { metadata: { batchRootId: "root" } });
+    const reference = frameNode("reference", -120, { metadata: { shotId: "shot-2" } });
+    const nodes = [root, child, reference];
+    assert.equal(groupableCanvasSelection(new Set(["root", "child"]), indexNodes(nodes)), null);
+    const selection = groupableCanvasSelection(new Set(["child", "reference"]), indexNodes(nodes));
+    assert.deepEqual(selection, new Set(["root", "reference"]));
+    assert.ok(selection);
+    const grouped = assignCanvasVisualGroup(nodes, selection, "frame");
+    const [frame] = collectCanvasVisualGroups(indexNodes(grouped));
+    assert.deepEqual(frame.bounds, { left: -120, top: 0, right: 100, bottom: 80 });
+    assert.deepEqual(withCanvasBatchChildren(grouped, frame.memberIds), new Set(["root", "reference", "child"]));
+    assert.equal(groupableCanvasSelection(new Set(["child", "reference"]), indexNodes(grouped)), null);
+
+    const expanded = [{ ...grouped[0], metadata: { ...root.metadata, imageBatchExpanded: true } }, ...grouped.slice(1)];
+    assert.equal(collectCanvasVisualGroups(indexNodes(expanded))[0].bounds.right, 340);
+    const disbanded = assignCanvasVisualGroup(grouped, frame.memberIds);
+    assert.deepEqual(collectCanvasVisualGroups(indexNodes(disbanded)), []);
+    assert.equal(JSON.stringify(disbanded), JSON.stringify(nodes));
+});
+
+test("复制分组和批次会重建各自 ID，单独复制成员不会加入原组", () => {
+    const original = [
+        frameNode("root", 0, { visualGroupId: "frame", metadata: { isBatchRoot: true, batchChildIds: ["child"], primaryImageId: "child" } }),
+        frameNode("child", 240, { metadata: { batchRootId: "root" } }),
+        frameNode("reference", -120, { visualGroupId: "frame", metadata: { shotId: "shot-2" } }),
+    ];
+    let serial = 0;
+    const nextId = () => `copy-${++serial}`;
+    const { copies, idMap } = cloneCanvasNodes(original, { x: 25, y: 50 }, nextId);
+    const [root, child, reference] = copies;
+    assert.equal(root.visualGroupId, reference.visualGroupId);
+    assert.ok(root.visualGroupId && root.visualGroupId !== "frame");
+    assert.equal(child.metadata?.batchRootId, idMap.get("root"));
+    assert.deepEqual(root.metadata?.batchChildIds, [child.id]);
+    assert.equal(root.metadata?.primaryImageId, child.id);
+    assert.deepEqual(reference.position, { x: -95, y: 50 });
+    assert.equal(reference.metadata?.shotId, "shot-2");
+    assert.equal(cloneCanvasNodes([original[2]], { x: 0, y: 0 }, nextId).copies[0].visualGroupId, undefined);
 });
 
 test("视口适配默认最多放大 5 倍，元素列表聚焦最多放大 1 倍", () => {
