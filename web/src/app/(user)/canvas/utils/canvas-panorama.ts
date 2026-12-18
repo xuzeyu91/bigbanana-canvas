@@ -7,11 +7,6 @@ export function fitPanoramaTextureSize(width: number, maxTextureSize: number) {
     return { width: 2 * height, height };
 }
 
-export function fitPanoramaFrameSize(cssWidth: number, pixelRatio: number) {
-    const units = Math.max(1, Math.floor(Math.min(cssWidth * Math.min(pixelRatio, 2), 1920) / 16));
-    return { width: units * 16, height: units * 9 };
-}
-
 export type PanoramaView = { yaw: number; pitch: number; fov: number };
 
 export const defaultPanoramaView: PanoramaView = { yaw: 0, pitch: 0, fov: 65 };

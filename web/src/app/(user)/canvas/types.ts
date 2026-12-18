@@ -1,3 +1,5 @@
+import type { DirectorScene } from "./utils/canvas-director-scene";
+
 export type Position = {
     x: number;
     y: number;
@@ -15,6 +17,7 @@ export enum CanvasNodeType {
     Config = "config",
     Video = "video",
     Audio = "audio",
+    DirectorDesk = "director-desk",
 }
 
 export type CanvasNodeStatus = "idle" | "success" | "loading" | "error";
@@ -43,6 +46,7 @@ export type CanvasNodeMetadata = {
     errorDetails?: string;
     fontSize?: number;
     markdownPreview?: boolean;
+    directorScene?: DirectorScene;
     generationMode?: CanvasGenerationMode;
     generationType?: CanvasImageGenerationType;
     model?: string;

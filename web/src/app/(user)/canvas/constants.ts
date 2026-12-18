@@ -1,5 +1,6 @@
 import { CanvasNodeType } from "./types";
 import type { CanvasNodeMetadata } from "./types";
+import { defaultDirectorScene } from "./utils/canvas-director-scene";
 
 type CanvasNodeSpec = {
     width: number;
@@ -14,6 +15,7 @@ export const NODE_DEFAULT_SIZE = {
     [CanvasNodeType.Config]: { width: 340, height: 240, title: "生成配置" },
     [CanvasNodeType.Video]: { width: 420, height: 236, title: "Video" },
     [CanvasNodeType.Audio]: { width: 340, height: 120, title: "Audio" },
+    [CanvasNodeType.DirectorDesk]: { width: 280, height: 160, title: "3D 导演台" },
 } satisfies Record<CanvasNodeType, { width: number; height: number; title: string }>;
 
 export const NODE_SPECS = {
@@ -36,6 +38,10 @@ export const NODE_SPECS = {
     [CanvasNodeType.Audio]: {
         ...NODE_DEFAULT_SIZE[CanvasNodeType.Audio],
         metadata: { content: "", status: "idle" },
+    },
+    [CanvasNodeType.DirectorDesk]: {
+        ...NODE_DEFAULT_SIZE[CanvasNodeType.DirectorDesk],
+        metadata: { directorScene: defaultDirectorScene },
     },
 } satisfies Record<CanvasNodeType, CanvasNodeSpec>;
 

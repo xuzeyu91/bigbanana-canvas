@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Image as ImageIcon, LayoutGrid, ListFilter, Music2, PanelLeftClose, Search, Settings2, Type, Video } from "lucide-react";
+import { Box, Image as ImageIcon, LayoutGrid, ListFilter, Music2, PanelLeftClose, Search, Settings2, Type, Video } from "lucide-react";
 import { Input } from "antd";
 
 import { canvasThemes } from "@/lib/canvas-theme";
@@ -24,6 +24,7 @@ const NODE_TYPE_LABEL: Record<CanvasNodeType, string> = {
     [CanvasNodeType.Audio]: "音频",
     [CanvasNodeType.Text]: "文本",
     [CanvasNodeType.Config]: "配置",
+    [CanvasNodeType.DirectorDesk]: "3D 导演台",
 };
 
 const NODE_TYPE_ICON = {
@@ -32,6 +33,7 @@ const NODE_TYPE_ICON = {
     [CanvasNodeType.Audio]: Music2,
     [CanvasNodeType.Text]: Type,
     [CanvasNodeType.Config]: Settings2,
+    [CanvasNodeType.DirectorDesk]: Box,
 };
 
 const GRID_PREFERENCE_KEY = "canvas-node-list-grid";

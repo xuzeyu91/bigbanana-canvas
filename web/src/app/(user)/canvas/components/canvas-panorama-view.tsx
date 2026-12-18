@@ -5,7 +5,8 @@ import { App, Button } from "antd";
 import { Camera, Minus, Plus, RotateCcw } from "lucide-react";
 import { MathUtils, Mesh, MeshBasicMaterial, PerspectiveCamera, RepeatWrapping, Scene, SphereGeometry, SRGBColorSpace, Texture, WebGLRenderer } from "three";
 
-import { adjustPanoramaView, defaultPanoramaView, fitPanoramaFrameSize, fitPanoramaTextureSize, isEquirectangularSize, type PanoramaView } from "../utils/canvas-panorama";
+import { encodeCanvasPng, fitCanvasFrameSize } from "../utils/canvas-frame";
+import { adjustPanoramaView, defaultPanoramaView, fitPanoramaTextureSize, isEquirectangularSize, type PanoramaView } from "../utils/canvas-panorama";
 
 type Props = {
     source: string;
@@ -89,7 +90,7 @@ export default function CanvasPanoramaView({ source, onBack, onCapture }: Props)
             signal.throwIfAborted();
             const width = canvas.clientWidth;
             if (!renderer || !width) return false;
-            const size = fitPanoramaFrameSize(width, window.devicePixelRatio);
+            const size = fitCanvasFrameSize(width, window.devicePixelRatio);
             if (canvas.width !== size.width || canvas.height !== size.height) renderer.setSize(size.width, size.height, false);
             camera.fov = view.fov;
             camera.updateProjectionMatrix();
@@ -150,7 +151,7 @@ export default function CanvasPanoramaView({ source, onBack, onCapture }: Props)
                     capture: () => {
                         // Render immediately before encoding; the WebGL drawing buffer is not preserved.
                         if (context.isContextLost() || !render()) throw new Error("当前无法截取全景画面，请重新打开。");
-                        return new Promise((resolve, reject) => canvas.toBlob((blob) => blob?.size ? resolve(blob) : reject(new Error("无法编码全景截图，请重试。")), "image/png"));
+                        return encodeCanvasPng(canvas, "无法编码全景截图，请重试。");
                     },
                 };
                 setPhase({ kind: "ready" });

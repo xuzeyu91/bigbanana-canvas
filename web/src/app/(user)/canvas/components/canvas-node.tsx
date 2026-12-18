@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import dynamic from "next/dynamic";
-import { BookOpenText, ChevronRight, Image as ImageIcon, Music2, RefreshCw, Star, Video } from "lucide-react";
+import { BookOpenText, Box, ChevronRight, Image as ImageIcon, Music2, RefreshCw, Star, Video } from "lucide-react";
 
 import { canvasThemes } from "@/lib/canvas-theme";
 import { isComposingKeyboardEvent } from "@/lib/keyboard-event";
@@ -57,6 +57,7 @@ type CanvasNodeProps = {
     onRetry?: (node: CanvasNodeData) => void;
     onGenerateImage?: (node: CanvasNodeData) => void;
     onViewImage?: (node: CanvasNodeData) => void;
+    onOpenDirectorDesk: (nodeId: string) => void;
     onContextMenu: (event: React.MouseEvent, nodeId: string) => void;
 };
 
@@ -86,6 +87,7 @@ type NodeContentRendererProps = {
     onGenerateImage?: (node: CanvasNodeData) => void;
     onToggleBatch?: () => void;
     onSetBatchPrimary?: () => void;
+    onOpenDirectorDesk: (nodeId: string) => void;
 };
 
 export const CanvasNode = React.memo(function CanvasNode({
@@ -124,6 +126,7 @@ export const CanvasNode = React.memo(function CanvasNode({
     onRetry,
     onGenerateImage,
     onViewImage,
+    onOpenDirectorDesk,
     onContextMenu,
 }: CanvasNodeProps) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
@@ -400,6 +403,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                         onGenerateImage={onGenerateImage}
                         onToggleBatch={() => onToggleBatch?.(data.id)}
                         onSetBatchPrimary={() => onSetBatchPrimary?.(data)}
+                        onOpenDirectorDesk={onOpenDirectorDesk}
                     />
                 </div>
 
@@ -416,8 +420,12 @@ export const CanvasNode = React.memo(function CanvasNode({
                 <ResizeHandle corner="bottom-right" onMouseDown={handleResizeMouseDown} />
             </div>
 
-            <ConnectionHandleDot side="left" visible={hovered || isSelected || isConnecting} onMouseDown={(event) => onConnectStart(event, data.id, "target")} />
-            <ConnectionHandleDot side="right" visible={data.type !== CanvasNodeType.Config && (hovered || isSelected || isConnecting)} onMouseDown={(event) => onConnectStart(event, data.id, "source")} />
+            {data.type !== CanvasNodeType.DirectorDesk ? (
+                <>
+                    <ConnectionHandleDot side="left" visible={hovered || isSelected || isConnecting} onMouseDown={(event) => onConnectStart(event, data.id, "target")} />
+                    <ConnectionHandleDot side="right" visible={data.type !== CanvasNodeType.Config && (hovered || isSelected || isConnecting)} onMouseDown={(event) => onConnectStart(event, data.id, "source")} />
+                </>
+            ) : null}
 
             {showPanel && !isResizingNode && renderPanel ? (
                 <div
@@ -448,7 +456,25 @@ const nodeContentRenderers = {
     [CanvasNodeType.Config]: EmptyImageContent,
     [CanvasNodeType.Video]: VideoNodeContent,
     [CanvasNodeType.Audio]: AudioNodeContent,
+    [CanvasNodeType.DirectorDesk]: DirectorDeskContent,
 } satisfies Record<CanvasNodeType, (props: NodeContentRendererProps) => ReactNode>;
+
+function DirectorDeskContent({ node, theme, onOpenDirectorDesk }: Pick<NodeContentRendererProps, "node" | "theme" | "onOpenDirectorDesk">) {
+    return (
+        <div className="flex flex-col items-center gap-2.5 text-center text-sm" style={{ color: theme.node.text }}>
+            <Box className="size-7" style={{ color: theme.node.muted }} aria-hidden />
+            <span className="font-medium">3D 导演台</span>
+            <button
+                type="button"
+                className="rounded-lg border px-3 py-1.5 text-xs transition hover:opacity-70"
+                style={{ background: theme.node.panel, borderColor: theme.node.stroke }}
+                onPointerDown={(event) => event.stopPropagation()}
+                onMouseDown={(event) => event.stopPropagation()}
+                onClick={(event) => { event.stopPropagation(); onOpenDirectorDesk(node.id); }}
+            >打开导演台</button>
+        </div>
+    );
+}
 
 function LoadingContent({ theme }: Pick<NodeContentRendererProps, "theme">) {
     return (

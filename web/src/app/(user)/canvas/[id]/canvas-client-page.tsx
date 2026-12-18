@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent as ReactChangeEvent, DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from "react";
+import dynamic from "next/dynamic";
 import { useParams, useRouter } from "next/navigation";
 import { Bot, Clapperboard, Home, ImageIcon, Images, List, Menu, Music2, PanelLeft, Plus, Redo2, Settings2, Trash2, Undo2, Upload, Video } from "lucide-react";
 import { saveAs } from "file-saver";
@@ -21,6 +22,7 @@ import { UserStatusActions } from "@/components/layout/user-status-actions";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { cropDataUrl, splitDataUrl, upscaleDataUrl } from "../utils/canvas-image-data";
+import { defaultDirectorScene, type DirectorScene } from "../utils/canvas-director-scene";
 import { fitNodeSize, nodeSizeFromRatio } from "../utils/canvas-node-size";
 import { connectionsForCopy, remapCopiedConnections } from "../utils/canvas-connections";
 import { assignCanvasVisualGroup, cloneCanvasNodes, collectCanvasVisualGroups, getCanvasNodeBounds, groupableCanvasSelection, withCanvasBatchChildren } from "../utils/canvas-groups";
@@ -74,6 +76,11 @@ import {
 } from "../types";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
+
+const CanvasDirectorDesk = dynamic(() => import("../components/canvas-director-desk"), {
+    ssr: false,
+    loading: () => <p role="status" className="py-8 text-center">正在打开 3D 导演台…</p>,
+});
 
 type CanvasClipboard = {
     nodes: CanvasNodeData[];
@@ -364,6 +371,7 @@ function InfiniteCanvasPage() {
     const [superResolveNodeId, setSuperResolveNodeId] = useState<string | null>(null);
     const [angleNodeId, setAngleNodeId] = useState<string | null>(null);
     const [previewNodeId, setPreviewNodeId] = useState<string | null>(null);
+    const [directorDeskNodeId, setDirectorDeskNodeId] = useState<string | null>(null);
     const [assistantCollapsed, setAssistantCollapsed] = useState(true);
     const [assistantMounted, setAssistantMounted] = useState(false);
     const [assistantClosing, setAssistantClosing] = useState(false);
@@ -858,6 +866,8 @@ function InfiniteCanvasPage() {
     const superResolveNode = superResolveNodeId ? nodeById.get(superResolveNodeId) || null : null;
     const angleNode = angleNodeId ? nodeById.get(angleNodeId) || null : null;
     const previewNode = previewNodeId ? nodeById.get(previewNodeId) || null : null;
+    const directorDeskNode = directorDeskNodeId ? nodeById.get(directorDeskNodeId) : undefined;
+    const directorDeskOpen = directorDeskNode?.type === CanvasNodeType.DirectorDesk;
     const hasMultipleSelectedNodes = selectedNodeIds.size > 1;
     const activeNodeId = hasMultipleSelectedNodes ? null : hoveredNodeId || (selectedNodeIds.size === 1 ? Array.from(selectedNodeIds)[0] : null);
     const batchChildCountById = useMemo(() => {
@@ -1018,7 +1028,7 @@ function InfiniteCanvasPage() {
             setNodes((prev) => [...prev, newNode]);
             setSelectedNodeIds(new Set([newNode.id]));
             setSelectedConnectionId(null);
-            if (type !== CanvasNodeType.Text && type !== CanvasNodeType.Audio) setDialogNodeId(newNode.id);
+            if (type !== CanvasNodeType.Text && type !== CanvasNodeType.Audio && type !== CanvasNodeType.DirectorDesk) setDialogNodeId(newNode.id);
         },
         [effectiveConfig.canvasImageCount, effectiveConfig.count, effectiveConfig.imageModel, effectiveConfig.model, effectiveConfig.size, getCanvasCenter],
     );
@@ -1056,6 +1066,7 @@ function InfiniteCanvasPage() {
             setHoveredNodeId((current) => (current && allIds.has(current) ? null : current));
             setToolbarNodeId((current) => (current && allIds.has(current) ? null : current));
             setDialogNodeId((current) => (current && allIds.has(current) ? null : current));
+            setDirectorDeskNodeId((current) => (current && allIds.has(current) ? null : current));
             setEditingNodeId((current) => (current && allIds.has(current) ? null : current));
             setInfoNodeId((current) => (current && allIds.has(current) ? null : current));
             setCropNodeId((current) => (current && allIds.has(current) ? null : current));
@@ -1107,6 +1118,7 @@ function InfiniteCanvasPage() {
         setMaskEditNodeId(null);
         setAngleNodeId(null);
         setPreviewNodeId(null);
+        setDirectorDeskNodeId(null);
         setRunningNodeId(null);
         deselectCanvas();
         setClearConfirmOpen(false);
@@ -1643,6 +1655,7 @@ function InfiniteCanvasPage() {
 
     useEffect(() => {
         const handleKeyDown = (event: KeyboardEvent) => {
+            if (directorDeskOpen) return;
             const target = event.target instanceof Element ? event.target : null;
             if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement || target?.closest("[contenteditable='true'],[data-canvas-no-zoom]")) return;
 
@@ -1711,7 +1724,7 @@ function InfiniteCanvasPage() {
 
         window.addEventListener("keydown", handleKeyDown);
         return () => window.removeEventListener("keydown", handleKeyDown);
-    }, [copySelectedNodes, deleteConnection, deleteNodes, pasteCopiedNodes, pasteSystemClipboard, redoCanvas, selectedConnectionId, setConnecting, undoCanvas]);
+    }, [copySelectedNodes, deleteConnection, deleteNodes, directorDeskOpen, pasteCopiedNodes, pasteSystemClipboard, redoCanvas, selectedConnectionId, setConnecting, undoCanvas]);
 
     const handleConnectStart = useCallback(
         (event: ReactMouseEvent, nodeId: string, handleType: "source" | "target") => {
@@ -1828,6 +1841,20 @@ function InfiniteCanvasPage() {
         setNodes((prev) => prev.map((node) => (node.id === nodeId ? applyNodeConfigPatch(node, patch) : node)));
     }, []);
 
+    const handleDirectorSceneChange = useCallback((nodeId: string, edit: (scene: DirectorScene) => DirectorScene) => {
+        setNodes((nodes) => {
+            const index = nodes.findIndex((node) => node.id === nodeId && node.type === CanvasNodeType.DirectorDesk);
+            if (index === -1) return nodes;
+            const node = nodes[index];
+            const previous = node.metadata?.directorScene ?? defaultDirectorScene;
+            const directorScene = edit(previous);
+            if (directorScene === previous) return nodes;
+            const next = nodes.slice();
+            next[index] = { ...node, metadata: { ...node.metadata, directorScene } };
+            return next;
+        });
+    }, []);
+
     const updateProductionMetadata = useCallback((ids: Set<string>, patch: Partial<CanvasNodeMetadata>) => {
         if (!ids.size) return;
         setNodes((prev) => prev.map((node) => (ids.has(node.id) ? { ...node, metadata: { ...node.metadata, ...patch } } : node)));
@@ -1849,12 +1876,16 @@ function InfiniteCanvasPage() {
         (nodeId: string) => {
             const node = nodesRef.current.find((item) => item.id === nodeId);
             if (!node) return null;
+            if (node.type === CanvasNodeType.DirectorDesk) {
+                message.info("3D 导演台不执行生成，可将取景截图用作参考图。");
+                return null;
+            }
             const mode = inferNodeGenerationMode(node);
             const generationConfig = buildGenerationConfig(effectiveConfig, node, mode);
             const context = applyLockedShotReferences(buildNodeGenerationContext(nodeId, nodesRef.current, connectionsRef.current, node.metadata?.composerContent ?? node.metadata?.prompt ?? node.metadata?.content ?? ""), node, nodesRef.current);
             return preflightCanvasGeneration({ node, nodes: nodesRef.current, mode, prompt: context.prompt, model: generationConfig.model, videoMode: generationConfig.videoMode, inputCount: { text: context.textCount, image: context.imageCount, video: context.videoCount, audio: context.audioCount } });
         },
-        [effectiveConfig],
+        [effectiveConfig, message],
     );
 
     const downloadNodeImage = useCallback((node: CanvasNodeData) => {
@@ -1914,6 +1945,23 @@ function InfiniteCanvasPage() {
             }
             commitCanvasHistory(createHistoryEntry());
             appendCapturedImage(node, image, `${node.title || "全景"} · 取景截图`);
+            message.success("已保存取景截图到画布");
+        },
+        [appendCapturedImage, commitCanvasHistory, createHistoryEntry, message],
+    );
+
+    const captureDirectorNodeFrame = useCallback(
+        async (nodeId: string, frame: Blob, viewName: string, signal: AbortSignal) => {
+            signal.throwIfAborted();
+            const image = await uploadImage(frame);
+            const node = nodesRef.current.find((item) => item.id === nodeId && item.type === CanvasNodeType.DirectorDesk);
+            if (signal.aborted || !node) {
+                await deleteStoredImages([image.storageKey]);
+                signal.throwIfAborted();
+                throw new Error("导演台节点已删除，无法保存截图。");
+            }
+            commitCanvasHistory(createHistoryEntry());
+            appendCapturedImage(node, image, `${node.title} · ${viewName}截图`);
             message.success("已保存取景截图到画布");
         },
         [appendCapturedImage, commitCanvasHistory, createHistoryEntry, message],
@@ -2374,6 +2422,10 @@ function InfiniteCanvasPage() {
         async (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => {
             const sourceNode = nodesRef.current.find((node) => node.id === nodeId);
             if (!sourceNode) return;
+            if (sourceNode.type === CanvasNodeType.DirectorDesk) {
+                message.info("3D 导演台不执行生成，可将取景截图用作参考图。");
+                return;
+            }
             const generationConfig = buildGenerationConfig(effectiveConfig, sourceNode, mode);
             const configError = modelRequestConfigError(generationConfig, generationConfig.model, mode);
             if (configError) {
@@ -3248,7 +3300,7 @@ function InfiniteCanvasPage() {
                             isConnectionTarget={connectionTargetNodeId === node.id}
                             isConnecting={Boolean(connectingParams)}
                             editRequestNonce={editingNodeId === node.id ? editRequestNonce : 0}
-                            showPanel={dialogNodeId === node.id && !selectionBox}
+                            showPanel={node.type !== CanvasNodeType.DirectorDesk && dialogNodeId === node.id && !selectionBox}
                             batchCount={batchChildCountById.get(node.id) || 0}
                             batchExpanded={Boolean(node.metadata?.imageBatchExpanded)}
                             batchClosing={Boolean(node.metadata?.batchRootId && collapsingBatchIds.has(node.metadata.batchRootId))}
@@ -3322,6 +3374,7 @@ function InfiniteCanvasPage() {
                             onRetry={(node) => void handleRetryNode(node)}
                             onGenerateImage={generateImageFromTextNode}
                             onViewImage={(node) => setPreviewNodeId(node.id)}
+                            onOpenDirectorDesk={setDirectorDeskNodeId}
                             onContextMenu={(event, id) => {
                                 event.preventDefault();
                                 event.stopPropagation();
@@ -3429,6 +3482,7 @@ function InfiniteCanvasPage() {
                     onAddAudio={() => createNode(CanvasNodeType.Audio)}
                     onAddText={() => createNode(CanvasNodeType.Text)}
                     onAddConfig={() => createNode(CanvasNodeType.Config)}
+                    onAddDirectorDesk={() => createNode(CanvasNodeType.DirectorDesk)}
                     onUndo={undoCanvas}
                     onRedo={redoCanvas}
                     onUpload={() => handleUploadRequest()}
@@ -3507,6 +3561,12 @@ function InfiniteCanvasPage() {
 
                 {previewNode?.metadata?.content ? (
                     <CanvasMediaPreview key={previewNode.id} node={previewNode} source={previewNode.metadata.content} onClose={() => setPreviewNodeId(null)} onCapture={capturePanoramaNodeFrame} />
+                ) : null}
+
+                {directorDeskOpen ? (
+                    <Modal title="3D 导演台" open centered width={1160} footer={null} mask={{ closable: false }} onCancel={() => setDirectorDeskNodeId(null)}>
+                        <CanvasDirectorDesk key={directorDeskNode.id} node={directorDeskNode} onSceneChange={handleDirectorSceneChange} onCapture={captureDirectorNodeFrame} />
+                    </Modal>
                 ) : null}
 
                 <Modal
@@ -3937,6 +3997,7 @@ function normalizeConnection(firstNodeId: string, secondNodeId: string, nodes: C
     const first = nodes.find((node) => node.id === firstNodeId);
     const second = nodes.find((node) => node.id === secondNodeId);
     if (!first || !second || first.id === second.id) return null;
+    if (first.type === CanvasNodeType.DirectorDesk || second.type === CanvasNodeType.DirectorDesk) return null;
     if (first.type === CanvasNodeType.Config && second.type === CanvasNodeType.Config) return null;
     if (second.type === CanvasNodeType.Config) return { fromNodeId: first.id, toNodeId: second.id };
     if (first.type === CanvasNodeType.Config && firstHandleType === "target") return { fromNodeId: second.id, toNodeId: first.id };

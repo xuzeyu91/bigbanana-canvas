@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { connectionsForCopy, remapCopiedConnections } from "./canvas-connections.ts";
+import { createDirectorObject, defaultDirectorScene, editDirectorObject, isDirectorScene } from "./canvas-director-scene.ts";
+import { fitCanvasFrameSize } from "./canvas-frame.ts";
 import { buildCanvasShotGenerationSummaries, getRecentCanvasGenerationRecords, updateCanvasVideoTask } from "./canvas-generation-records.ts";
 import { assignCanvasVisualGroup, cloneCanvasNodes, collectCanvasVisualGroups, groupableCanvasSelection, withCanvasBatchChildren } from "./canvas-groups.ts";
-import { adjustPanoramaView, defaultPanoramaView, fitPanoramaFrameSize, fitPanoramaTextureSize, isEquirectangularSize } from "./canvas-panorama.ts";
+import { adjustPanoramaView, defaultPanoramaView, fitPanoramaTextureSize, isEquirectangularSize } from "./canvas-panorama.ts";
 import { createCanvasSaveQueue } from "./canvas-save-queue.ts";
 import { fitCanvasBounds, fitCanvasNodeBounds } from "./canvas-viewport.ts";
 import { resolveVideoFrameTime } from "./canvas-video-frame.ts";
@@ -24,9 +26,9 @@ test("全景仅接受 2:1 原图，超出设备纹理上限时保持比例", () 
 });
 
 test("取景缓冲区在小窗和高 DPI 下都生成 16:9，输出上限为 1920×1080", () => {
-    assert.deepEqual(fitPanoramaFrameSize(347, 1.25), { width: 432, height: 243 });
-    assert.deepEqual(fitPanoramaFrameSize(320, 3), { width: 640, height: 360 });
-    assert.deepEqual(fitPanoramaFrameSize(1500, 2), { width: 1920, height: 1080 });
+    assert.deepEqual(fitCanvasFrameSize(347, 1.25), { width: 432, height: 243 });
+    assert.deepEqual(fitCanvasFrameSize(320, 3), { width: 640, height: 360 });
+    assert.deepEqual(fitCanvasFrameSize(1500, 2), { width: 1920, height: 1080 });
 });
 
 test("全景可向两侧越过接缝，仰俯与变焦不会越界", () => {
@@ -61,6 +63,35 @@ const frameNode = (id: string, x: number, patch?: Partial<CanvasNodeData>): Canv
     id, title: id, type: "image" as CanvasNodeData["type"], position: { x, y: 0 }, width: 100, height: 80, ...patch,
 });
 const indexNodes = (nodes: CanvasNodeData[]) => new Map(nodes.map((node) => [node.id, node]));
+
+test("导演台副本移动机位后能重新读取，原场景不变", () => {
+    const source = frameNode("desk", 0, { type: "director-desk" as CanvasNodeData["type"], metadata: { directorScene: defaultDirectorScene } });
+    const [copy] = cloneCanvasNodes([source], { x: 36, y: 36 }, () => "desk-copy").copies;
+    const scene = copy.metadata?.directorScene;
+    assert.ok(isDirectorScene(scene));
+    const camera = scene.find((object) => object.kind === "camera");
+    assert.ok(camera);
+    const changed = editDirectorObject(scene, camera.id, (object) => ({ ...object, y: 7 }));
+    const savedScene: unknown = JSON.parse(JSON.stringify(changed));
+    assert.ok(isDirectorScene(savedScene));
+    assert.equal(savedScene.find((object) => object.id === camera.id)?.y, 7);
+    assert.deepEqual(source.metadata?.directorScene, scene);
+    assert.notEqual(source.metadata?.directorScene?.find((object) => object.id === camera.id)?.y, 7);
+});
+
+test("导演台新增对象有独立名称及位置；拒绝无效机位参数及重复对象 ID", () => {
+    const first = createDirectorObject(defaultDirectorScene, "prop", "prop-1");
+    const second = createDirectorObject([...defaultDirectorScene, first], "prop", "prop-2");
+    assert.notEqual(first.name, second.name);
+    assert.notEqual(first.x, createDirectorObject([{ ...first, name: "桌子" }], "prop", "prop-3").x);
+    assert.ok(isDirectorScene([...defaultDirectorScene, first, second]));
+    assert.ok(isDirectorScene([]));
+    assert.equal(isDirectorScene([first, { ...second, id: first.id }]), false);
+    const camera = defaultDirectorScene.find((object) => object.kind === "camera");
+    assert.ok(camera);
+    assert.equal(isDirectorScene([{ ...camera, fov: 170 }]), false);
+    assert.equal(isDirectorScene([{ ...camera, x: "4" }]), false);
+});
 
 test("打组不改变节点位置或镜头归属；批次按主图选择，解散仅解除布局关系", () => {
     const root = frameNode("root", 0, { metadata: { isBatchRoot: true, batchChildIds: ["child"], shotId: "shot-1", resourceLocked: true } });
