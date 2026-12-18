@@ -1,5 +1,5 @@
 import { museOmniReferenceError, resolveVideoModelCapabilities, viduReferenceImageError } from "@/lib/video-model-capabilities";
-import { CanvasNodeType, type CanvasGenerationMode, type CanvasGenerationRecord, type CanvasNodeData, type CanvasNodeMetadata, type CanvasProductionResourceRole, type CanvasShotStage } from "../types";
+import { CanvasNodeType, type CanvasGenerationMode, type CanvasNodeData, type CanvasProductionResourceRole, type CanvasShotStage } from "../types";
 
 export const productionResourceRoles: Array<{ value: CanvasProductionResourceRole; label: string }> = [
     { value: "character", label: "角色" },
@@ -79,18 +79,6 @@ export function preflightCanvasGeneration({ node, nodes, mode, prompt, model, vi
     }
 
     return { issues, canGenerate: !issues.some((item) => item.severity === "error") };
-}
-
-export function createGenerationRecord(id: string, mode: CanvasGenerationMode, model: string, prompt: string, preflight: CanvasProductionPreflight): CanvasGenerationRecord {
-    return { id, mode, status: "running", model, prompt: prompt.trim().slice(0, 500), startedAt: new Date().toISOString(), warningCount: preflight.issues.filter((item) => item.severity === "warning").length };
-}
-
-export function appendGenerationRecord(metadata: CanvasNodeMetadata | undefined, record: CanvasGenerationRecord): CanvasNodeMetadata {
-    return { ...metadata, generationRecords: [...(metadata?.generationRecords || []), record].slice(-20) };
-}
-
-export function finishGenerationRecord(metadata: CanvasNodeMetadata | undefined, id: string, patch: Pick<CanvasGenerationRecord, "status" | "error">): CanvasNodeMetadata {
-    return { ...metadata, generationRecords: (metadata?.generationRecords || []).map((record) => (record.id === id ? { ...record, ...patch, finishedAt: new Date().toISOString() } : record)) };
 }
 
 function resolveShotStage(nodes: CanvasNodeData[]): CanvasShotStage {

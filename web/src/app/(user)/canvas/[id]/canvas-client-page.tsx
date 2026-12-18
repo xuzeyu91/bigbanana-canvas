@@ -54,7 +54,8 @@ import { CanvasZoomControls } from "../components/canvas-zoom-controls";
 import { useCanvasStore } from "../stores/use-canvas-store";
 import { applyCanvasAgentOps, type CanvasAgentOp, type CanvasAgentSnapshot } from "../utils/canvas-agent-ops";
 import { buildCanvasResourceReferences, buildNodeMentionReferences, type CanvasResourceReference } from "../utils/canvas-resource-references";
-import { appendGenerationRecord, createGenerationRecord, finishGenerationRecord, inferNodeGenerationMode, preflightCanvasGeneration, resolveVideoReferenceImageLimit as resolveProductionVideoReferenceImageLimit } from "../utils/canvas-production";
+import { appendGenerationRecord, createGenerationRecord, finishGenerationRecord, updateCanvasVideoTask, type GenerationRecordOutcome } from "../utils/canvas-generation-records";
+import { inferNodeGenerationMode, preflightCanvasGeneration, resolveVideoReferenceImageLimit as resolveProductionVideoReferenceImageLimit } from "../utils/canvas-production";
 import type { CanvasAgentMode } from "../components/canvas-agent-chat-ui";
 import {
     CanvasNodeType,
@@ -542,21 +543,21 @@ function InfiniteCanvasPage() {
             const controller = new AbortController();
             resumingVideoTasksRef.current.set(node.id, { taskKey, controller });
             startGenerationRequest(node.id, node.id, node.id, controller);
-            const updateMatchingTask = (update: (item: CanvasNodeData) => CanvasNodeData) => {
+            const updateMatchingTask = (update: (item: CanvasNodeData) => CanvasNodeData, outcome?: GenerationRecordOutcome) => {
                 if (resumingVideoTasksRef.current.get(node.id)?.controller !== controller || controller.signal.aborted) return;
-                setNodes((current) => current.map((item) => (item.id === node.id && item.metadata?.videoTaskId === task.id ? update(item) : item)));
+                setNodes((current) => updateCanvasVideoTask(current, node.id, task.id, update, outcome));
             };
             let taskFailed = false;
             void resumeVideoGenerationTask(effectiveConfig, task, { signal: controller.signal, onTaskFailed: () => (taskFailed = true) })
                 .then((result) => storeGeneratedVideo(result))
                 .then((video) => {
                     const videoSize = fitNodeSize(video.width || node.width, video.height || node.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
-                    updateMatchingTask((item) => ({ ...item, width: videoSize.width, height: videoSize.height, position: { x: item.position.x + item.width / 2 - videoSize.width / 2, y: item.position.y + item.height / 2 - videoSize.height / 2 }, metadata: { ...item.metadata, ...videoMetadata(video), videoTaskId: undefined, videoTaskProvider: undefined, videoTaskModel: undefined } }));
+                    updateMatchingTask((item) => ({ ...item, width: videoSize.width, height: videoSize.height, position: { x: item.position.x + item.width / 2 - videoSize.width / 2, y: item.position.y + item.height / 2 - videoSize.height / 2 }, metadata: { ...item.metadata, ...videoMetadata(video), ...CLEARED_VIDEO_TASK } }), { status: "success" });
                 })
                 .catch((error) => {
                     if (controller.signal.aborted) return;
                     const errorDetails = error instanceof Error ? error.message : "视频任务恢复失败";
-                    updateMatchingTask((item) => ({ ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails, ...(taskFailed ? { videoTaskId: undefined, videoTaskProvider: undefined, videoTaskModel: undefined } : {}) } }));
+                    updateMatchingTask((item) => ({ ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails, ...(taskFailed ? CLEARED_VIDEO_TASK : {}) } }), taskFailed ? { status: "error", error: errorDetails } : undefined);
                 })
                 .finally(() => {
                     finishGenerationRequest(node.id, controller);
@@ -2380,6 +2381,7 @@ function InfiniteCanvasPage() {
                             videoTaskId: node.metadata?.videoTaskId,
                             videoTaskProvider: node.metadata?.videoTaskProvider,
                             videoTaskModel: node.metadata?.videoTaskModel,
+                            videoTaskRecord: node.metadata?.videoTaskRecord,
                             status: status || (hasRemoteVideoTask ? NODE_STATUS_ERROR : sourceNode.metadata?.status || NODE_STATUS_SUCCESS),
                             errorDetails: errorDetails || (hasRemoteVideoTask ? "已停止任务轮询；远端任务仍在运行，可点击重试继续查询。" : undefined),
                         },
@@ -2657,7 +2659,7 @@ function InfiniteCanvasPage() {
                         metadata: { ...(regenerateExistingNode ? sourceNode.metadata : inheritProductionMetadata(sourceNode.metadata)), prompt: effectivePrompt, status: NODE_STATUS_LOADING, model: generationConfig.model, size: generationConfig.size, seconds: generationConfig.videoSeconds, videoMode: generationConfig.videoMode, generateAudio: generationConfig.videoGenerateAudio, watermark: generationConfig.videoWatermark, references: generationReferenceUrls(generationContext), errorDetails: undefined },
                     };
                     pendingChildIds = [videoId];
-                    setNodes((prev) => (isEmptyVideoNode || regenerateExistingNode ? prev.map((node) => (node.id === nodeId ? { ...node, ...videoNode } : node)) : [...prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS } } : node)), videoNode]));
+                    setNodes((prev) => (isEmptyVideoNode || regenerateExistingNode ? prev.map((node) => (node.id === nodeId ? { ...node, ...videoNode, metadata: { ...videoNode.metadata, generationRecords: node.metadata?.generationRecords } } : node)) : [...prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS } } : node)), videoNode]));
                     if (!isEmptyVideoNode && !regenerateExistingNode) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: videoId }]);
                     const controller = startGenerationRequest(videoId, nodeId, nodeId, runController);
                     let taskKey: string | undefined;
@@ -2668,9 +2670,9 @@ function InfiniteCanvasPage() {
                                 onTaskCreated: (task) => {
                                     taskKey = videoTaskKey(projectId, task);
                                     activeVideoTaskKeysRef.current.add(taskKey);
-                                    setNodes((current) => current.map((item) => (item.id === videoId ? { ...item, metadata: { ...item.metadata, videoTaskId: task.id, videoTaskProvider: task.provider, videoTaskModel: task.model } } : item)));
+                                    setNodes((current) => current.map((item) => (item.id === videoId ? { ...item, metadata: { ...item.metadata, videoTaskId: task.id, videoTaskProvider: task.provider, videoTaskModel: task.model, videoTaskRecord: { nodeId, recordId: generationRecord.id } } } : item)));
                                 },
-                                onTaskFailed: () => setNodes((current) => current.map((item) => (item.id === videoId ? { ...item, metadata: { ...item.metadata, videoTaskId: undefined, videoTaskProvider: undefined, videoTaskModel: undefined } } : item))),
+                                onTaskFailed: () => setNodes((current) => current.map((item) => (item.id === videoId ? { ...item, metadata: { ...item.metadata, ...CLEARED_VIDEO_TASK } } : item))),
                             }),
                         );
                         if (controller.signal.aborted) {
@@ -2679,7 +2681,7 @@ function InfiniteCanvasPage() {
                         }
                         prepareRegeneratedNodeHistory();
                         const videoSize = fitNodeSize(video.width || spec.width, video.height || spec.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
-                        setNodes((prev) => prev.map((node) => (node.id === videoId ? { ...node, width: videoSize.width, height: videoSize.height, position: { x: node.position.x + node.width / 2 - videoSize.width / 2, y: node.position.y + node.height / 2 - videoSize.height / 2 }, metadata: { ...node.metadata, ...videoMetadata(video), prompt: effectivePrompt, model: generationConfig.model, size: generationConfig.size, seconds: generationConfig.videoSeconds, videoMode: generationConfig.videoMode, generateAudio: generationConfig.videoGenerateAudio, watermark: generationConfig.videoWatermark, references: generationReferenceUrls(generationContext), videoTaskId: undefined, videoTaskProvider: undefined, videoTaskModel: undefined } } : node)));
+                        setNodes((prev) => prev.map((node) => (node.id === videoId ? { ...node, width: videoSize.width, height: videoSize.height, position: { x: node.position.x + node.width / 2 - videoSize.width / 2, y: node.position.y + node.height / 2 - videoSize.height / 2 }, metadata: { ...node.metadata, ...videoMetadata(video), prompt: effectivePrompt, model: generationConfig.model, size: generationConfig.size, seconds: generationConfig.videoSeconds, videoMode: generationConfig.videoMode, generateAudio: generationConfig.videoGenerateAudio, watermark: generationConfig.videoWatermark, references: generationReferenceUrls(generationContext), ...CLEARED_VIDEO_TASK } } : node)));
                         generationRecordStatus = "success";
                     } finally {
                         if (taskKey) activeVideoTaskKeysRef.current.delete(taskKey);
@@ -2703,7 +2705,7 @@ function InfiniteCanvasPage() {
                         metadata: { ...(regenerateExistingNode ? sourceNode.metadata : inheritProductionMetadata(sourceNode.metadata)), prompt: effectivePrompt, status: NODE_STATUS_LOADING, ...buildAudioGenerationMetadata(generationConfig), errorDetails: undefined },
                     };
                     pendingChildIds = [audioId];
-                    setNodes((prev) => (isEmptyAudioNode || regenerateExistingNode ? prev.map((node) => (node.id === nodeId ? { ...node, ...audioNode } : node)) : [...prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS } } : node)), audioNode]));
+                    setNodes((prev) => (isEmptyAudioNode || regenerateExistingNode ? prev.map((node) => (node.id === nodeId ? { ...node, ...audioNode, metadata: { ...audioNode.metadata, generationRecords: node.metadata?.generationRecords } } : node)) : [...prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_SUCCESS } } : node)), audioNode]));
                     if (!isEmptyAudioNode && !regenerateExistingNode) setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: nodeId, toNodeId: audioId }]);
                     const controller = startGenerationRequest(audioId, nodeId, nodeId, runController);
                     try {
@@ -2831,12 +2833,12 @@ function InfiniteCanvasPage() {
                 try {
                     const video = await storeGeneratedVideo(await resumeVideoGenerationTask(effectiveConfig, task, { signal: controller.signal, onTaskFailed: () => (taskFailed = true) }));
                     const videoSize = fitNodeSize(video.width || node.width, video.height || node.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
-                    if (!controller.signal.aborted && resumingVideoTasksRef.current.get(node.id)?.controller === controller) setNodes((prev) => prev.map((item) => (item.id === node.id && item.metadata?.videoTaskId === task.id ? { ...item, width: videoSize.width, height: videoSize.height, position: { x: item.position.x + item.width / 2 - videoSize.width / 2, y: item.position.y + item.height / 2 - videoSize.height / 2 }, metadata: { ...item.metadata, ...videoMetadata(video), videoTaskId: undefined, videoTaskProvider: undefined, videoTaskModel: undefined } } : item)));
+                    if (!controller.signal.aborted && resumingVideoTasksRef.current.get(node.id)?.controller === controller) setNodes((prev) => updateCanvasVideoTask(prev, node.id, task.id, (item) => ({ ...item, width: videoSize.width, height: videoSize.height, position: { x: item.position.x + item.width / 2 - videoSize.width / 2, y: item.position.y + item.height / 2 - videoSize.height / 2 }, metadata: { ...item.metadata, ...videoMetadata(video), ...CLEARED_VIDEO_TASK } }), { status: "success" }));
                 } catch (error) {
                     if (!isGenerationCanceled(error)) {
                         const errorDetails = error instanceof Error ? error.message : "视频任务恢复失败";
                         message.error(errorDetails);
-                        setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails, ...(taskFailed ? { videoTaskId: undefined, videoTaskProvider: undefined, videoTaskModel: undefined } : {}) } } : item)));
+                        if (!controller.signal.aborted && resumingVideoTasksRef.current.get(node.id)?.controller === controller) setNodes((prev) => updateCanvasVideoTask(prev, node.id, task.id, (item) => ({ ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails, ...(taskFailed ? CLEARED_VIDEO_TASK : {}) } }), taskFailed ? { status: "error", error: errorDetails } : undefined));
                     }
                 } finally {
                     finishGenerationRequest(node.id, controller);
@@ -2928,13 +2930,13 @@ function InfiniteCanvasPage() {
                             onTaskCreated: (task) => {
                                 createdVideoTaskKey = videoTaskKey(projectId, task);
                                 activeVideoTaskKeysRef.current.add(createdVideoTaskKey);
-                                setNodes((current) => current.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, videoTaskId: task.id, videoTaskProvider: task.provider, videoTaskModel: task.model } } : item)));
+                                setNodes((current) => current.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, videoTaskId: task.id, videoTaskProvider: task.provider, videoTaskModel: task.model, videoTaskRecord: { nodeId: node.id, recordId: retryRecordId } } } : item)));
                             },
-                            onTaskFailed: () => setNodes((current) => current.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, videoTaskId: undefined, videoTaskProvider: undefined, videoTaskModel: undefined } } : item))),
+                            onTaskFailed: () => setNodes((current) => current.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, ...CLEARED_VIDEO_TASK } } : item))),
                         }),
                     );
                     const videoSize = fitNodeSize(video.width || node.width, video.height || node.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
-                    setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, width: videoSize.width, height: videoSize.height, position: { x: item.position.x + item.width / 2 - videoSize.width / 2, y: item.position.y + item.height / 2 - videoSize.height / 2 }, metadata: { ...item.metadata, ...videoMetadata(video), prompt, model: generationConfig.model, size: generationConfig.size, seconds: generationConfig.videoSeconds, videoMode: generationConfig.videoMode, generateAudio: generationConfig.videoGenerateAudio, watermark: generationConfig.videoWatermark, videoTaskId: undefined, videoTaskProvider: undefined, videoTaskModel: undefined } } : item)));
+                    setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, width: videoSize.width, height: videoSize.height, position: { x: item.position.x + item.width / 2 - videoSize.width / 2, y: item.position.y + item.height / 2 - videoSize.height / 2 }, metadata: { ...item.metadata, ...videoMetadata(video), prompt, model: generationConfig.model, size: generationConfig.size, seconds: generationConfig.videoSeconds, videoMode: generationConfig.videoMode, generateAudio: generationConfig.videoGenerateAudio, watermark: generationConfig.videoWatermark, ...CLEARED_VIDEO_TASK } } : item)));
                     retryRecordStatus = "success";
                     return;
                 }
@@ -4019,6 +4021,8 @@ function modelFieldByMode(mode: CanvasNodeGenerationMode) {
 function resetInterruptedGeneration(nodes: CanvasNodeData[]) {
     return nodes.map((node) => (node.metadata?.status === "loading" && !(node.type === CanvasNodeType.Video && node.metadata.videoTaskId && node.metadata.videoTaskProvider && node.metadata.videoTaskModel) ? { ...node, metadata: { ...node.metadata, status: "error" as const, errorDetails: "页面刷新后生成已中断，请重新生成。" } } : node));
 }
+
+const CLEARED_VIDEO_TASK = { videoTaskId: undefined, videoTaskProvider: undefined, videoTaskModel: undefined, videoTaskRecord: undefined };
 
 function videoTaskKey(projectId: string, task: Pick<VideoGenerationTask, "id" | "provider">) {
     return `${projectId}:${task.provider}:${task.id}`;

@@ -79,6 +79,7 @@ export type CanvasNodeMetadata = {
     videoTaskId?: string;
     videoTaskProvider?: "openai" | "seedance";
     videoTaskModel?: string;
+    videoTaskRecord?: { nodeId: string; recordId: string };
     resourceRole?: CanvasProductionResourceRole;
     resourceLocked?: boolean;
     shotId?: string;

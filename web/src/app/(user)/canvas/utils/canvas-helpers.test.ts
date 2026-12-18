@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { connectionsForCopy, remapCopiedConnections } from "./canvas-connections.ts";
+import { buildCanvasShotGenerationSummaries, getRecentCanvasGenerationRecords, updateCanvasVideoTask } from "./canvas-generation-records.ts";
 import { assignCanvasVisualGroup, cloneCanvasNodes, collectCanvasVisualGroups, groupableCanvasSelection, withCanvasBatchChildren } from "./canvas-groups.ts";
 import { createCanvasSaveQueue } from "./canvas-save-queue.ts";
 import { fitCanvasBounds, fitCanvasNodeBounds } from "./canvas-viewport.ts";
 import { resolveVideoFrameTime } from "./canvas-video-frame.ts";
 import { isComposingKeyboardEvent } from "../../../../lib/keyboard-event.ts";
 import { createPreferenceFile, parsePreferenceFile } from "../../../../services/config-file.ts";
-import type { CanvasNodeData } from "../types";
+import type { CanvasGenerationRecord, CanvasNodeData } from "../types";
 
 const connection = (id: string, fromNodeId: string, toNodeId: string) => ({ id, fromNodeId, toNodeId });
 
@@ -79,6 +80,67 @@ test("复制分组和批次会重建各自 ID，单独复制成员不会加入�
     assert.deepEqual(reference.position, { x: -95, y: 50 });
     assert.equal(reference.metadata?.shotId, "shot-2");
     assert.equal(cloneCanvasNodes([original[2]], { x: 0, y: 0 }, nextId).copies[0].visualGroupId, undefined);
+});
+
+const attempt = (id: string, patch?: Partial<CanvasGenerationRecord>): CanvasGenerationRecord => ({
+    id, mode: "image", status: "success", model: "channel-a::image-model", startedAt: "2026-01-01T00:00:10.000Z", finishedAt: "2026-01-01T00:00:11.500Z", ...patch,
+});
+
+test("镜头按记录中的渠道和模型分组，平均耗时只纳入有效的成功或失败记录", () => {
+    const nodes = [
+        frameNode("shot-node", 0, { metadata: { shotId: "shot", generationRecords: [
+            attempt("success"),
+            attempt("failure", { status: "error", finishedAt: "2026-01-01T00:00:12.500Z" }),
+            attempt("invalid-time", { finishedAt: "2026-01-01T00:00:09.000Z" }),
+            attempt("cancelled", { status: "cancelled", model: "channel-b::image-model" }),
+            attempt("unfinished", { status: "running", model: "channel-b::image-model", finishedAt: undefined }),
+            attempt("old", { model: undefined, finishedAt: undefined }),
+        ] } }),
+        frameNode("unassigned", 0, { metadata: { generationRecords: [attempt("excluded")] } }),
+    ];
+    assert.deepEqual(buildCanvasShotGenerationSummaries(nodes).get("shot"), {
+        total: 6,
+        counts: { success: 3, error: 1, cancelled: 1, running: 1 },
+        averageMs: 2000,
+        models: [
+            { model: "channel-a::image-model", total: 3, counts: { success: 2, error: 1, cancelled: 0, running: 0 }, averageMs: 2000 },
+            { model: "channel-b::image-model", total: 2, counts: { success: 0, error: 0, cancelled: 1, running: 1 }, averageMs: null },
+            { model: "", total: 1, counts: { success: 1, error: 0, cancelled: 0, running: 0 }, averageMs: null },
+        ],
+    });
+});
+
+test("折叠批次子图的重试计入主图镜头，副本和旧重复记录不增加生成次数", () => {
+    const batch = attempt("batch");
+    const root = frameNode("root", 0, { metadata: { shotId: "shot", isBatchRoot: true, batchChildIds: ["child"], generationRecords: [batch] } });
+    const child = frameNode("child", 120, { metadata: { batchRootId: root.id, generationRecords: [attempt("child-retry", { status: "error" })] } });
+    const legacy = frameNode("old-copy", 240, { metadata: { shotId: "other-shot", generationRecords: [batch, attempt("new")] } });
+    let serial = 0;
+    const { copies } = cloneCanvasNodes([root, child], { x: 0, y: 50 }, () => `copy-${++serial}`);
+    const summaries = buildCanvasShotGenerationSummaries([root, child, legacy, ...copies]);
+    assert.equal(summaries.get("shot")?.total, 2);
+    assert.equal(summaries.get("shot")?.counts.error, 1);
+    assert.equal(summaries.get("other-shot")?.total, 1);
+    assert.equal(buildCanvasShotGenerationSummaries(copies).size, 0);
+    assert.deepEqual(getRecentCanvasGenerationRecords([root, legacy], new Set([legacy.id]), 5).map(({ id }) => id), ["new"]);
+});
+
+test("视频续查完成只更新匹配的原尝试，不因查询新增记录", () => {
+    const source = frameNode("source", 0, { metadata: {
+        shotId: "shot", shotStage: "generating", generationRecords: [
+            attempt("pending", { mode: "video", status: "running", finishedAt: undefined }),
+            attempt("previous", { mode: "video", status: "cancelled" }),
+        ],
+    } });
+    const result = frameNode("result", 120, { metadata: { videoTaskId: "task", videoTaskRecord: { nodeId: source.id, recordId: "pending" } } });
+    const nodes = [source, result];
+    const markDone = (node: CanvasNodeData): CanvasNodeData => ({ ...node, metadata: { ...node.metadata, status: "success", videoTaskId: undefined, videoTaskRecord: undefined } });
+    assert.equal(updateCanvasVideoTask(nodes, result.id, "stale-task", markDone, { status: "success" }), nodes);
+    const resumed = updateCanvasVideoTask(nodes, result.id, "task", markDone, { status: "success" });
+    assert.equal(resumed[1].metadata?.status, "success");
+    assert.equal(resumed[0].metadata?.shotStage, "completed");
+    assert.deepEqual(resumed[0].metadata?.generationRecords?.map(({ id, status }) => [id, status]), [["pending", "success"], ["previous", "cancelled"]]);
+    assert.equal(buildCanvasShotGenerationSummaries(resumed).get("shot")?.total, 2);
 });
 
 test("视口适配默认最多放大 5 倍，元素列表聚焦最多放大 1 倍", () => {
