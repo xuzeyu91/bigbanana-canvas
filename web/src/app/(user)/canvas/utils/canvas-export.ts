@@ -1,8 +1,9 @@
 import { saveAs } from "file-saver";
 
-import { createZip } from "@/lib/zip";
-import { getMediaBlob } from "@/services/file-storage";
-import { getImageBlob } from "@/services/image-storage";
+import { collectMediaStorageKeys } from "@/lib/media-storage-keys";
+import { createZip, readZip } from "@/lib/zip";
+import { getMediaBlob, setMediaBlob } from "@/services/file-storage";
+import { getImageBlob, setImageBlob } from "@/services/image-storage";
 import type { CanvasExportAsset, CanvasExportFile } from "../export-types";
 import type { CanvasProject } from "../stores/use-canvas-store";
 import { CanvasNodeType, type CanvasNodeData } from "../types";
@@ -14,9 +15,9 @@ export async function exportCanvasProjects(projects: CanvasProject[], fileName =
         projects.map(async (project) => {
             const files: CanvasExportAsset[] = [];
             await Promise.all(
-                collectStorageKeys(project).map(async (storageKey) => {
+                Array.from(collectMediaStorageKeys(project), async (storageKey) => {
                     const blob = storageKey.startsWith("image:") ? await getImageBlob(storageKey) : await getMediaBlob(storageKey);
-                    if (!blob) {
+                    if (!blob?.size) {
                         missingMedia += 1;
                         return;
                     }
@@ -33,6 +34,40 @@ export async function exportCanvasProjects(projects: CanvasProject[], fileName =
     const zip = await createZip([{ name: "projects.json", data: JSON.stringify(data, null, 2) }, ...zipFiles]);
     saveAs(zip, `${safeFileName(fileName)}.zip`);
     return { missingMedia };
+}
+
+export async function importCanvasProjects(file: Blob) {
+    const zip = await readZip(file);
+    const manifest = zip.get("projects.json");
+    if (!manifest) throw new Error("画布备份缺少项目清单。");
+    const data = JSON.parse(await manifest.text()) as CanvasExportFile;
+    if (data?.app !== "infinite-canvas" || !Array.isArray(data.projects) || !data.projects.length || data.projects.some((item) => (
+        typeof item?.project?.id !== "string" || !Array.isArray(item.project.nodes) || !Array.isArray(item.project.connections) || !Array.isArray(item.files)
+    ))) throw new Error("不是有效的画布备份。");
+
+    const projects = data.projects.map(({ project }) => project);
+    const files = new Map<string, { blob: Blob; mimeType: string }>();
+    for (const project of data.projects) {
+        for (const item of project.files) {
+            if (!item || typeof item.mimeType !== "string") continue;
+            const blob = zip.get(item.path);
+            if (blob?.size && blob.size === item.bytes) files.set(item.storageKey, { blob, mimeType: item.mimeType });
+        }
+    }
+    let missingMedia = 0;
+    await Promise.all(Array.from(collectMediaStorageKeys(projects), async (key) => {
+        const isImage = key.startsWith("image:");
+        // Storage keys are immutable and may be shared by other local projects.
+        if ((await (isImage ? getImageBlob(key) : getMediaBlob(key)))?.size) return;
+        const entry = files.get(key);
+        if (!entry) {
+            missingMedia++;
+            return;
+        }
+        const blob = entry.blob.slice(0, entry.blob.size, entry.mimeType);
+        await (isImage ? setImageBlob(key, blob) : setMediaBlob(key, blob));
+    }));
+    return { projects, missingMedia };
 }
 
 export async function exportCanvasNodes(nodes: CanvasNodeData[], fileName = "画布元素") {
@@ -66,13 +101,6 @@ export async function exportCanvasNodes(nodes: CanvasNodeData[], fileName = "画
 
     const zip = await createZip(zipFiles);
     saveAs(zip, `${safeFileName(fileName)}.zip`);
-}
-
-function collectStorageKeys(value: unknown, keys = new Set<string>()) {
-    if (!value || typeof value !== "object") return [...keys];
-    if ("storageKey" in value && typeof value.storageKey === "string" && value.storageKey.includes(":")) keys.add(value.storageKey);
-    Object.values(value).forEach((item) => (Array.isArray(item) ? item.forEach((child) => collectStorageKeys(child, keys)) : collectStorageKeys(item, keys)));
-    return [...keys];
 }
 
 function safeFileName(value: string) {

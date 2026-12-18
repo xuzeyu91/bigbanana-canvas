@@ -4,6 +4,7 @@ import { seedanceReferenceLabel } from "@/lib/seedance-video";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "../types";
+import { CONFIG_REFERENCE_PATTERN } from "../utils/canvas-connections";
 import { getGenerationResourceNodes } from "../utils/canvas-resource-references";
 
 export type NodeGenerationContext = {
@@ -62,7 +63,7 @@ function buildComposerGenerationContext(inputs: NodeGenerationInput[], prompt: s
     let lastIndex = 0;
     let nextPrompt = "";
 
-    for (const match of prompt.matchAll(/@\[node:([^\]]+)\]/g)) {
+    for (const match of prompt.matchAll(CONFIG_REFERENCE_PATTERN)) {
         if (match.index === undefined) continue;
         hasToken = true;
         nextPrompt += prompt.slice(lastIndex, match.index);
@@ -181,12 +182,13 @@ function readReferenceImage(node: CanvasNodeData): ReferenceImage | null {
     };
 }
 
-function readReferenceVideo(node: CanvasNodeData): ReferenceVideo | null {
+export function readReferenceVideo(node: CanvasNodeData): ReferenceVideo | null {
     if (node.type !== CanvasNodeType.Video || !node.metadata?.content) return null;
+    const type = node.metadata.mimeType || "video/mp4";
     return {
         id: node.id,
-        name: `${node.title || node.id}.mp4`,
-        type: node.metadata.mimeType || "video/mp4",
+        name: `${node.title || node.id}.${type.split(";")[0] === "video/webm" ? "webm" : "mp4"}`,
+        type,
         url: node.metadata.content,
         storageKey: node.metadata.storageKey,
         bytes: node.metadata.bytes,

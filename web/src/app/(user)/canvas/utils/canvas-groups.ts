@@ -1,4 +1,7 @@
 import type { CanvasNodeData, Position } from "../types";
+import { CONFIG_REFERENCE_PATTERN } from "./canvas-connections.ts";
+import { CLEARED_VIDEO_TASK } from "./canvas-generation-records.ts";
+import { isEquirectangularSize } from "./canvas-panorama.ts";
 import type { CanvasBounds } from "./canvas-viewport";
 
 export type CanvasVisualGroup = {
@@ -62,6 +65,35 @@ export function withCanvasBatchChildren(nodes: readonly CanvasNodeData[], nodeId
     return ids;
 }
 
+export function applyCanvasBatchPrimary(root: CanvasNodeData, child: CanvasNodeData): CanvasNodeData {
+    if (!root.metadata?.isBatchRoot || child.metadata?.batchRootId !== root.id || !child.metadata.content) return root;
+    const next = copyImageMedia(root, child);
+    return { ...next, metadata: { ...next.metadata, primaryImageId: child.id } };
+}
+
+export function replaceCanvasBatchImage(nodes: CanvasNodeData[], replacement: CanvasNodeData): CanvasNodeData[] {
+    const { id, metadata } = replacement;
+    return nodes.map((node) => {
+        if (node.id === id) return replacement;
+        if (node.id === metadata?.batchRootId && node.metadata?.primaryImageId === id) return applyCanvasBatchPrimary(node, replacement);
+        if (metadata?.isBatchRoot && node.id === metadata.primaryImageId && node.metadata?.batchRootId === id) return copyImageMedia(node, replacement);
+        return node;
+    });
+}
+
+function copyImageMedia(target: CanvasNodeData, source: CanvasNodeData): CanvasNodeData {
+    const { content, storageKey, mimeType, bytes, naturalWidth, naturalHeight, freeResize } = source.metadata ?? {};
+    return {
+        ...target,
+        width: source.width,
+        height: source.height,
+        metadata: {
+            ...target.metadata, content, storageKey, mimeType, bytes, naturalWidth, naturalHeight, freeResize,
+            panoramaScene: isEquirectangularSize(naturalWidth, naturalHeight) ? target.metadata?.panoramaScene : undefined,
+        },
+    };
+}
+
 export function cloneCanvasNodes(nodes: CanvasNodeData[], offset: Position, createId: () => string) {
     const entries = nodes.map((source) => ({ source, id: createId() }));
     const idMap = new Map(entries.map(({ source, id }) => [source.id, id]));
@@ -73,6 +105,10 @@ export function cloneCanvasNodes(nodes: CanvasNodeData[], offset: Position, crea
     const remap = (id?: string) => id ? idMap.get(id) : undefined;
     const copies = entries.map(({ source, id }) => {
         const metadata = source.metadata;
+        const pending = metadata?.status === "loading" || Boolean(metadata?.videoTaskId);
+        const composerContent = source.type === "config"
+            ? metadata?.composerContent?.replace(CONFIG_REFERENCE_PATTERN, (token, id: string) => idMap.has(id) ? `@[node:${idMap.get(id)}]` : token)
+            : metadata?.composerContent;
         return {
             ...source,
             id,
@@ -80,12 +116,15 @@ export function cloneCanvasNodes(nodes: CanvasNodeData[], offset: Position, crea
             visualGroupId: source.visualGroupId ? groupIds.get(source.visualGroupId) : undefined,
             metadata: metadata ? {
                 ...metadata,
+                composerContent,
                 batchRootId: remap(metadata.batchRootId),
                 batchChildIds: metadata.batchChildIds?.map(remap).filter((childId): childId is string => childId !== undefined),
                 primaryImageId: remap(metadata.primaryImageId),
                 ...(metadata.directorBackgroundId ? { directorBackgroundId: remap(metadata.directorBackgroundId) ?? metadata.directorBackgroundId } : {}),
                 generationRecords: undefined,
-                videoTaskRecord: undefined,
+                ...CLEARED_VIDEO_TASK,
+                ...(pending ? { status: metadata.content ? "success" as const : "idle" as const, errorDetails: undefined } : {}),
+                shotStage: metadata.shotStage === "generating" ? "ready" as const : metadata.shotStage,
             } : undefined,
         };
     });

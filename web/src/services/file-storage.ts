@@ -2,6 +2,7 @@
 
 import localforage from "localforage";
 import { nanoid } from "nanoid";
+import { collectMediaStorageKeys } from "@/lib/media-storage-keys";
 
 export type UploadedFile = { url: string; storageKey: string; bytes: number; mimeType: string; width?: number; height?: number; durationMs?: number };
 
@@ -64,13 +65,6 @@ export async function cleanupUnusedMedia(usedData: unknown) {
         if (!usedKeys.has(key)) unused.push(key);
     });
     await Promise.all(unused.map((key) => store.removeItem(key)));
-}
-
-export function collectMediaStorageKeys(value: unknown, keys = new Set<string>()) {
-    if (!value || typeof value !== "object") return keys;
-    if ("storageKey" in value && typeof value.storageKey === "string" && value.storageKey.includes(":")) keys.add(value.storageKey);
-    Object.values(value).forEach((item) => (Array.isArray(item) ? item.forEach((child) => collectMediaStorageKeys(child, keys)) : collectMediaStorageKeys(item, keys)));
-    return keys;
 }
 
 function readVideoMeta(url: string, requireFrame = false) {

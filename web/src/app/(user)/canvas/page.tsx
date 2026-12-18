@@ -5,17 +5,13 @@ import { useRouter } from "next/navigation";
 import { App, Button } from "antd";
 import { Download, FileUp, Plus } from "lucide-react";
 
-import { readZip } from "@/lib/zip";
-import { setMediaBlob } from "@/services/file-storage";
-import { setImageBlob } from "@/services/image-storage";
 import { bootstrapNewApiSession } from "@/services/new-api-service";
 import { useConfigStore } from "@/stores/use-config-store";
 import { CanvasDeleteProjectsDialog } from "./components/canvas-delete-projects-dialog";
 import { CanvasProjectCard } from "./components/canvas-project-card";
-import type { CanvasExportFile } from "./export-types";
 import { useCanvasStore } from "./stores/use-canvas-store";
 import { useCanvasUiStore } from "./stores/use-canvas-ui-store";
-import { exportCanvasProjects } from "./utils/canvas-export";
+import { exportCanvasProjects, importCanvasProjects } from "./utils/canvas-export";
 
 export default function CanvasPage() {
     const { message } = App.useApp();
@@ -79,26 +75,24 @@ export default function CanvasPage() {
         const id = createProject(`BigBanana Canvas ${projects.length + 1}`);
         router.push(`/canvas/${id}`);
     };
+    const exportSelected = async () => {
+        try {
+            const { missingMedia } = await exportCanvasProjects(projects.filter((project) => selectedIds.includes(project.id)), `BigBanana Canvas-${selectedIds.length}个项目`);
+            if (missingMedia) message.warning(`画布备份已生成，但有 ${missingMedia} 处本地媒体缺失。`);
+        } catch (error) {
+            console.error("[canvas] 导出画布失败", error);
+            message.error("无法导出画布，请重试。");
+        }
+    };
     const importCanvas = async (file?: File) => {
         if (!file) return;
         try {
-            const zip = await readZip(file);
-            const projectFile = zip.get("projects.json");
-            if (!projectFile) throw new Error("missing projects.json");
-            const data = JSON.parse(await projectFile.text()) as CanvasExportFile;
-            await Promise.all(
-                data.projects.flatMap((project) =>
-                    project.files.map(async (item) => {
-                        const blob = zip.get(item.path);
-                        if (!blob) return;
-                        const typedBlob = blob.type ? blob : blob.slice(0, blob.size, item.mimeType);
-                        await (item.storageKey.startsWith("image:") ? setImageBlob(item.storageKey, typedBlob) : setMediaBlob(item.storageKey, typedBlob));
-                    }),
-                ),
-            );
-            data.projects.forEach((item) => importProject(item.project));
-            message.success(`已导入 ${data.projects.length} 个画布`);
-        } catch {
+            const { projects: imported, missingMedia } = await importCanvasProjects(file);
+            imported.forEach(importProject);
+            if (missingMedia) message.warning(`已导入 ${imported.length} 个画布，但有 ${missingMedia} 个本地媒体文件缺失。`);
+            else message.success(`已导入 ${imported.length} 个画布`);
+        } catch (error) {
+            console.error("[canvas] 导入画布备份失败", error);
             message.error("导入失败，请选择有效的画布压缩包");
         } finally {
             if (inputRef.current) inputRef.current.value = "";
@@ -116,7 +110,7 @@ export default function CanvasPage() {
                     <div className="flex items-center gap-2">
                         {selectedIds.length ? (
                             <>
-                                <Button disabled={!hydrated} icon={<Download className="size-4" />} onClick={() => void exportCanvasProjects(projects.filter((project) => selectedIds.includes(project.id)), `BigBanana Canvas-${selectedIds.length}个项目`)}>
+                                <Button disabled={!hydrated} icon={<Download className="size-4" />} onClick={() => void exportSelected()}>
                                     导出选中
                                 </Button>
                                 <Button disabled={!hydrated} onClick={() => setDeleteIds(selectedIds)}>

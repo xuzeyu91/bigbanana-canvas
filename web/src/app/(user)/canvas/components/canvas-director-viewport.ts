@@ -252,18 +252,32 @@ export function createDirectorViewport(host: HTMLElement, onMove: (id: string, p
         if (!capture) throw new Error("无法创建视频录制画面，请改用截图。");
         const stream = output.captureStream(30);
         const cancel = new AbortController();
+        const { signal } = controller;
+        let recorder: MediaRecorder | undefined;
+        let stopTimer: number | undefined;
+        let removeEncodingListeners: (() => void) | undefined;
         try {
-            const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 4_000_000 });
+            const encoder = recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 4_000_000 });
             const chunks: Blob[] = [];
-            recorder.ondataavailable = ({ data }) => { if (data.size) chunks.push(data); };
+            encoder.ondataavailable = ({ data }) => { if (data.size) chunks.push(data); };
+            let rejectEncoding: (error: Error) => void = () => {};
             const encoded = new Promise<Blob>((resolve, reject) => {
-                recorder.onstop = () => {
-                    if (chunks.length) resolve(new Blob(chunks, { type: recorder.mimeType.split(";")[0] }));
+                rejectEncoding = reject;
+                const onAbort = () => reject(signal.reason);
+                const onVisibility = () => { if (document.hidden) reject(new Error("页面已切换到后台，请保持导演台可见后重试。")); };
+                signal.addEventListener("abort", onAbort, { once: true });
+                document.addEventListener("visibilitychange", onVisibility);
+                removeEncodingListeners = () => {
+                    signal.removeEventListener("abort", onAbort);
+                    document.removeEventListener("visibilitychange", onVisibility);
+                };
+                encoder.onstop = () => {
+                    if (chunks.length) resolve(new Blob(chunks, { type: encoder.mimeType.split(";")[0] }));
                     else reject(new Error("没有录制到视频帧，请延长录制后重试。"));
                 };
-                recorder.onerror = () => reject(new Error("视频编码失败，请重试。"));
+                encoder.onerror = () => reject(new Error("视频编码失败，请重试。"));
             });
-            recorder.start();
+            encoder.start();
             const start = performance.now();
             let durationMs = 0;
             let lastFrame = -1;
@@ -276,12 +290,20 @@ export function createDirectorViewport(host: HTMLElement, onMove: (id: string, p
                     lastFrame = frame;
                 }).finally(() => {
                     durationMs = Math.min(seconds * 1000, Math.round(performance.now() - start));
-                    if (recorder.state !== "inactive") recorder.stop();
+                    if (cancel.signal.aborted || encoder.state === "inactive") return;
+                    stopTimer = window.setTimeout(() => rejectEncoding(new Error("视频编码超时，请重试或改用截图。")), 8000);
+                    encoder.stop();
                 }),
             ]);
-            controller.signal.throwIfAborted();
+            signal.throwIfAborted();
             return { blob, durationMs };
+        } catch (error) {
+            signal.throwIfAborted();
+            throw error;
         } finally {
+            window.clearTimeout(stopTimer);
+            removeEncodingListeners?.();
+            if (recorder) recorder.ondataavailable = recorder.onerror = recorder.onstop = null;
             cancel.abort();
             stream.getTracks().forEach((track) => track.stop());
             renderSoon();

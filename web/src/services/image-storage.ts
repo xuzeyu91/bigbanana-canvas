@@ -4,6 +4,7 @@ import localforage from "localforage";
 
 import { nanoid } from "nanoid";
 import { readImageMeta } from "@/lib/image-utils";
+import { collectMediaStorageKeys } from "@/lib/media-storage-keys";
 
 export type UploadedImage = {
     url: string;
@@ -129,7 +130,7 @@ function invalidateThumbnail(storageKey: string) {
 }
 
 export async function cleanupUnusedImages(usedData: unknown) {
-    const usedKeys = collectImageStorageKeys(usedData);
+    const usedKeys = collectMediaStorageKeys(usedData);
     const unused = new Set<string>();
     await store.iterate((_value, key) => {
         if (!usedKeys.has(key)) unused.add(key);
@@ -138,13 +139,6 @@ export async function cleanupUnusedImages(usedData: unknown) {
         if (!usedKeys.has(key)) unused.add(key);
     });
     await deleteStoredImages(unused);
-}
-
-export function collectImageStorageKeys(value: unknown, keys = new Set<string>()) {
-    if (!value || typeof value !== "object") return keys;
-    if ("storageKey" in value && typeof value.storageKey === "string" && value.storageKey.startsWith("image:")) keys.add(value.storageKey);
-    Object.values(value).forEach((item) => (Array.isArray(item) ? item.forEach((child) => collectImageStorageKeys(child, keys)) : collectImageStorageKeys(item, keys)));
-    return keys;
 }
 
 function blobToDataUrl(blob: Blob) {

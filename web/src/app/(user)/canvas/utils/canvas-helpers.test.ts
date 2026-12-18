@@ -5,13 +5,14 @@ import { PerspectiveCamera, Vector3 } from "three";
 import { connectionsForCopy, findRetrySourceNode, remapCopiedConnections } from "./canvas-connections.ts";
 import { createDirectorObject, defaultDirectorScene, directorMotionDuration, editDirectorObject, isDirectorScene, planDirectorOrbit, readDirectorDesk, recordDirectorKeyframe, sampleDirectorMotion } from "./canvas-director-scene.ts";
 import { fitCanvasFrameSize } from "./canvas-frame.ts";
-import { buildCanvasShotGenerationSummaries, getRecentCanvasGenerationRecords, summarizeCanvasGeneration, updateCanvasVideoTask } from "./canvas-generation-records.ts";
-import { assignCanvasVisualGroup, cloneCanvasNodes, collectCanvasVisualGroups, groupableCanvasSelection, withCanvasBatchChildren } from "./canvas-groups.ts";
+import { buildCanvasShotGenerationSummaries, getRecentCanvasGenerationRecords, recoverInterruptedCanvasGeneration, resolveCanvasShotStage, summarizeCanvasGeneration, updateCanvasVideoTask } from "./canvas-generation-records.ts";
+import { applyCanvasBatchPrimary, assignCanvasVisualGroup, cloneCanvasNodes, collectCanvasVisualGroups, groupableCanvasSelection, replaceCanvasBatchImage, withCanvasBatchChildren } from "./canvas-groups.ts";
 import { adjustPanoramaView, defaultPanoramaView, fitPanoramaTextureSize, isEquirectangularSize } from "./canvas-panorama.ts";
 import { createCanvasSaveQueue } from "./canvas-save-queue.ts";
 import { fitCanvasBounds, fitCanvasNodeBounds } from "./canvas-viewport.ts";
 import { resolveVideoFrameTime } from "./canvas-video-frame.ts";
 import { isComposingKeyboardEvent } from "../../../../lib/keyboard-event.ts";
+import { collectMediaStorageKeys } from "../../../../lib/media-storage-keys.ts";
 import { estimateListedVideoCost } from "../../../../lib/video-model-pricing.ts";
 import { createPreferenceFile, parsePreferenceFile } from "../../../../services/config-file.ts";
 import type { CanvasGenerationRecord, CanvasNodeData } from "../types";
@@ -72,6 +73,18 @@ const frameNode = (id: string, x: number, patch?: Partial<CanvasNodeData>): Canv
     id, title: id, type: "image" as CanvasNodeData["type"], position: { x, y: 0 }, width: 100, height: 80, ...patch,
 });
 const indexNodes = (nodes: CanvasNodeData[]) => new Map(nodes.map((node) => [node.id, node]));
+
+test("备份和清理保留仅在生成重试与会话中引用的本地媒体", () => {
+    const data = { projects: [{
+        nodes: [frameNode("result", 0, { metadata: {
+            storageKey: "image:result",
+            references: ["image:deleted-source", "image:result", "https://example.test/image:a", "image:/not-a-key", "data:image/png;base64,AAAA"],
+            prompt: "image:not-media",
+        } })],
+        chatSessions: [{ messages: [{ references: [{ storageKey: "image:chat" }, { storageKey: "video-reference:clip" }] }] }],
+    }], assets: [{ data: { storageKey: "audio:asset" } }] };
+    assert.deepEqual(collectMediaStorageKeys(data), new Set(["image:result", "image:deleted-source", "image:chat", "video-reference:clip", "audio:asset"]));
+});
 
 test("角色和机位的持久化轨迹按各自时间插值，转向走最短弧且预演不覆盖编辑姿态", () => {
     const [actor, camera] = defaultDirectorScene;
@@ -233,20 +246,49 @@ test("复制分组和批次会重建各自 ID，单独复制成员不会加入�
     const original = [
         frameNode("root", 0, { visualGroupId: "frame", metadata: { isBatchRoot: true, batchChildIds: ["child"], primaryImageId: "child" } }),
         frameNode("child", 240, { metadata: { batchRootId: "root" } }),
-        frameNode("reference", -120, { visualGroupId: "frame", metadata: { shotId: "shot-2" } }),
+        frameNode("config", -120, { type: "config" as CanvasNodeData["type"], visualGroupId: "frame", metadata: { shotId: "shot-2", composerContent: "@[node:root] 与 @[node:external]" } }),
     ];
     let serial = 0;
     const nextId = () => `copy-${++serial}`;
     const { copies, idMap } = cloneCanvasNodes(original, { x: 25, y: 50 }, nextId);
-    const [root, child, reference] = copies;
-    assert.equal(root.visualGroupId, reference.visualGroupId);
+    const [root, child, config] = copies;
+    assert.equal(root.visualGroupId, config.visualGroupId);
     assert.ok(root.visualGroupId && root.visualGroupId !== "frame");
     assert.equal(child.metadata?.batchRootId, idMap.get("root"));
     assert.deepEqual(root.metadata?.batchChildIds, [child.id]);
     assert.equal(root.metadata?.primaryImageId, child.id);
-    assert.deepEqual(reference.position, { x: -95, y: 50 });
-    assert.equal(reference.metadata?.shotId, "shot-2");
+    assert.deepEqual(config.position, { x: -95, y: 50 });
+    assert.equal(config.metadata?.shotId, "shot-2");
+    const links = remapCopiedConnections([connection("a", "root", "config"), connection("b", "external", "config")], idMap, nextId);
+    assert.equal(config.metadata?.composerContent, `@[node:${links[0].fromNodeId}] 与 @[node:${links[1].fromNodeId}]`);
     assert.equal(cloneCanvasNodes([original[2]], { x: 0, y: 0 }, nextId).copies[0].visualGroupId, undefined);
+});
+
+test("切换批次主图同步本地 Blob 和原始尺寸，不残留旧媒体或无效全景标记", () => {
+    const root = frameNode("root", 0, { metadata: { isBatchRoot: true, primaryImageId: "old", panoramaScene: true, storageKey: "image:old", mimeType: "image/jpeg", bytes: 21, naturalWidth: 512, naturalHeight: 256, references: ["image:ref"] } });
+    const child = frameNode("child", 100, { width: 128, height: 128, metadata: { batchRootId: root.id, content: "blob:child", storageKey: "image:child", mimeType: "image/png", bytes: 64, naturalWidth: 256, naturalHeight: 256 } });
+    const cover = applyCanvasBatchPrimary(root, child);
+    assert.deepEqual(cover.metadata, { ...root.metadata, content: "blob:child", storageKey: "image:child", mimeType: "image/png", bytes: 64, naturalWidth: 256, naturalHeight: 256, primaryImageId: child.id, freeResize: undefined, panoramaScene: undefined });
+    assert.equal(cover.width, 128);
+    const external = applyCanvasBatchPrimary(cover, { ...child, metadata: { batchRootId: root.id, content: "https://example.test/new.png" } });
+    assert.equal(external.metadata?.storageKey, undefined);
+    assert.equal(external.metadata?.mimeType, undefined);
+    assert.deepEqual([...collectMediaStorageKeys(external)], ["image:ref"]);
+    assert.equal(applyCanvasBatchPrimary(cover, { ...child, metadata: { batchRootId: root.id, status: "error" } }), cover);
+});
+
+test("重试批次根节点或主图同步双方媒体，非主图不覆盖封面", () => {
+    const primary = frameNode("primary", 120, { metadata: { batchRootId: "root", content: "blob:primary", storageKey: "image:primary" } });
+    const other = frameNode("other", 240, { metadata: { batchRootId: "root", content: "blob:other", storageKey: "image:other" } });
+    const root = applyCanvasBatchPrimary(frameNode("root", 0, { metadata: { isBatchRoot: true, batchChildIds: [primary.id, other.id] } }), primary);
+    const replace = (node: CanvasNodeData) => ({ ...node, metadata: { ...node.metadata, storageKey: "image:retry", content: "blob:new" } });
+    for (const target of [primary, root]) {
+        const next = replaceCanvasBatchImage([root, primary, other], replace(target));
+        assert.deepEqual(next.map((node) => node.metadata?.storageKey), ["image:retry", "image:retry", "image:other"]);
+        assert.equal(next[0].metadata?.primaryImageId, primary.id);
+        assert.equal(next[1].metadata?.batchRootId, root.id);
+    }
+    assert.equal(replaceCanvasBatchImage([root, primary, other], replace(other))[0], root);
 });
 
 const attempt = (id: string, patch?: Partial<CanvasGenerationRecord>): CanvasGenerationRecord => ({
@@ -316,22 +358,81 @@ test("折叠批次子图的重试计入主图镜头，副本和旧重复记录�
     assert.deepEqual(getRecentCanvasGenerationRecords([root, legacy], new Set([legacy.id]), 5).map(({ id }) => id), ["new"]);
 });
 
-test("视频续查完成只更新匹配的原尝试，不因查询新增记录", () => {
+const videoTask = { id: "task", model: "channel-a::video-model", provider: "openai" as const };
+const videoResult = (sourceId: string, recordId: string) => frameNode("result", 120, {
+    type: "video" as CanvasNodeData["type"],
+    metadata: { status: "loading", videoTaskId: videoTask.id, videoTaskProvider: videoTask.provider, videoTaskModel: videoTask.model, videoTaskRecord: { nodeId: sourceId, recordId } },
+});
+
+test("视频续查失败后仍可重试原任务，完成只更新匹配的渠道和尝试", () => {
     const source = frameNode("source", 0, { metadata: {
         shotId: "shot", shotStage: "generating", generationRecords: [
             attempt("pending", { mode: "video", status: "running", finishedAt: undefined }),
             attempt("previous", { mode: "video", status: "cancelled" }),
         ],
     } });
-    const result = frameNode("result", 120, { metadata: { videoTaskId: "task", videoTaskRecord: { nodeId: source.id, recordId: "pending" } } });
+    const result = videoResult(source.id, "pending");
     const nodes = [source, result];
     const markDone = (node: CanvasNodeData): CanvasNodeData => ({ ...node, metadata: { ...node.metadata, status: "success", videoTaskId: undefined, videoTaskRecord: undefined } });
-    assert.equal(updateCanvasVideoTask(nodes, result.id, "stale-task", markDone, { status: "success" }), nodes);
-    const resumed = updateCanvasVideoTask(nodes, result.id, "task", markDone, { status: "success" });
+    assert.equal(updateCanvasVideoTask(nodes, result.id, { ...videoTask, model: "other-channel::video-model" }, markDone, { status: "success" }), nodes);
+    const paused = updateCanvasVideoTask(nodes, result.id, videoTask, (node) => ({ ...node, metadata: { ...node.metadata, status: "error" } }), { status: "error", unmeasured: true });
+    assert.equal(paused[1].metadata?.videoTaskId, videoTask.id);
+    assert.equal(paused[0].metadata?.shotStage, "ready");
+    assert.equal(paused[0].metadata?.generationRecords?.[0].finishedAt, undefined);
+    const resumed = updateCanvasVideoTask(recoverInterruptedCanvasGeneration(paused), result.id, videoTask, markDone, { status: "success" });
     assert.equal(resumed[1].metadata?.status, "success");
     assert.equal(resumed[0].metadata?.shotStage, "completed");
     assert.deepEqual(resumed[0].metadata?.generationRecords?.map(({ id, status }) => [id, status]), [["pending", "success"], ["previous", "cancelled"]]);
     assert.equal(buildCanvasShotGenerationSummaries(resumed).get("shot")?.total, 2);
+});
+
+test("刷新结束中断的生成记录但不伪造耗时；可恢复的视频尝试保持运行", () => {
+    const source = frameNode("source", 0, { type: "config" as CanvasNodeData["type"], metadata: {
+        status: "success", shotStage: "generating", shotId: "shot", generationRecords: [
+            attempt("partial-batch", { status: "running", finishedAt: undefined }),
+            attempt("remote", { mode: "video", status: "running", finishedAt: undefined }),
+        ],
+    } });
+    const empty = frameNode("empty", 100, { metadata: { status: "loading", shotStage: "generating" } });
+    const result = videoResult(source.id, "remote");
+    const [restored, invalid, resumed] = recoverInterruptedCanvasGeneration([source, empty, result]);
+    assert.equal(restored.metadata?.status, "success");
+    assert.equal(restored.metadata?.shotStage, "generating");
+    assert.deepEqual(restored.metadata?.generationRecords?.map(({ status, finishedAt }) => [status, finishedAt]), [["error", undefined], ["running", undefined]]);
+    assert.equal(invalid.metadata?.status, "error");
+    assert.equal(invalid.metadata?.shotStage, "ready");
+    assert.equal(resumed, result);
+    assert.equal(summarizeCanvasGeneration([restored]).averageMs, null);
+    assert.equal(recoverInterruptedCanvasGeneration([source])[0].metadata?.shotStage, "ready");
+});
+
+test("复制仍在轮询的节点不继承远端任务，也不丢弃旧媒体", () => {
+    const result = videoResult("source", "remote");
+    const [pending, regenerating] = cloneCanvasNodes([
+        result,
+        { ...result, id: "regenerating", metadata: { ...result.metadata, content: "blob:old", storageKey: "video:old", shotStage: "generating" } },
+    ], { x: 20, y: 20 }, (() => { let id = 0; return () => `copy-${++id}`; })()).copies;
+    assert.equal(pending.metadata?.status, "idle");
+    assert.equal(regenerating.metadata?.status, "success");
+    assert.equal(regenerating.metadata?.storageKey, "video:old");
+    assert.equal(regenerating.metadata?.shotStage, "ready");
+    for (const { metadata } of [pending, regenerating]) {
+        assert.equal(metadata?.videoTaskId, undefined);
+        assert.equal(metadata?.videoTaskProvider, undefined);
+        assert.equal(metadata?.videoTaskModel, undefined);
+        assert.equal(metadata?.videoTaskRecord, undefined);
+    }
+});
+
+test("取景产出让镜头就绪，删除成片后不会沿用旧完成态", () => {
+    const draft = frameNode("desk", 0, { metadata: { shotStage: "draft" } });
+    const capture = frameNode("capture", 100, { metadata: { shotStage: "ready", content: "blob:frame" } });
+    const stale = frameNode("config", 200, { metadata: { shotStage: "completed" } });
+    const recording = frameNode("preview", 300, { type: "video" as CanvasNodeData["type"], metadata: { content: "blob:preview", directorRecording: true } });
+    const final = frameNode("final", 400, { type: "video" as CanvasNodeData["type"], metadata: { content: "blob:final" } });
+    assert.equal(resolveCanvasShotStage([draft, capture]), "ready");
+    assert.equal(resolveCanvasShotStage([stale, recording]), "ready");
+    assert.equal(resolveCanvasShotStage([stale, recording, final]), "completed");
 });
 
 test("视口适配默认最多放大 5 倍，元素列表聚焦最多放大 1 倍", () => {

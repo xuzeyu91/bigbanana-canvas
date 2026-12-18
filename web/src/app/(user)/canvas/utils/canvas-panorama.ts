@@ -1,5 +1,5 @@
-export function isEquirectangularSize(width: number, height: number) {
-    return Number.isInteger(width) && Number.isInteger(height) && height > 0 && width === 2 * height;
+export function isEquirectangularSize(width?: number, height?: number) {
+    return height !== undefined && Number.isInteger(width) && Number.isInteger(height) && height > 0 && width === 2 * height;
 }
 
 export function fitPanoramaTextureSize(width: number, maxTextureSize: number) {

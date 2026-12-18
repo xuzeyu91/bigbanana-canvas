@@ -2,6 +2,8 @@ import type { CanvasConnection, CanvasNodeData } from "../types";
 
 export type ConnectionIdFactory = () => string;
 
+export const CONFIG_REFERENCE_PATTERN = /@\[node:([^\]]+)\]/g;
+
 const defaultConnectionId: ConnectionIdFactory = () => `conn-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
 /** 复制节点时保留入边，让新节点仍然引用原来的上游节点。 */

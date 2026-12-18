@@ -2,7 +2,53 @@ import type { CanvasGenerationMode, CanvasGenerationRecord, CanvasNodeData, Canv
 import type { CanvasProductionPreflight } from "./canvas-production";
 
 export const CANVAS_GENERATION_RECORD_LIMIT = 20;
-export type GenerationRecordOutcome = Pick<CanvasGenerationRecord, "status" | "error">;
+export const CLEARED_VIDEO_TASK = { videoTaskId: undefined, videoTaskProvider: undefined, videoTaskModel: undefined, videoTaskRecord: undefined };
+export type GenerationRecordOutcome = Pick<CanvasGenerationRecord, "status" | "error"> & { unmeasured?: boolean };
+
+export function getCanvasVideoTask(node: CanvasNodeData) {
+    const { videoTaskId: id, videoTaskProvider: provider, videoTaskModel: model } = node.metadata ?? {};
+    return node.type === "video" && id && model && (provider === "openai" || provider === "seedance") ? { id, provider, model } : null;
+}
+
+export function recoverInterruptedCanvasGeneration(nodes: CanvasNodeData[]): CanvasNodeData[] {
+    const resumable = new Map<string, Set<string>>();
+    const pendingVideo = new Set<string>();
+    for (const node of nodes) {
+        if (node.metadata?.status !== "loading" || !getCanvasVideoTask(node)) continue;
+        pendingVideo.add(node.id);
+        const record = node.metadata.videoTaskRecord;
+        if (!record) continue;
+        const records = resumable.get(record.nodeId) ?? new Set<string>();
+        records.add(record.recordId);
+        resumable.set(record.nodeId, records);
+    }
+    const error = "页面刷新后生成已中断，请重试。";
+    return nodes.map((node) => {
+        const metadata = node.metadata;
+        if (!metadata) return node;
+        const records = resumable.get(node.id);
+        const canResume = (record: CanvasGenerationRecord) => record.mode === "video" && records?.has(record.id);
+        const resumes = pendingVideo.has(node.id) || metadata.generationRecords?.some(canResume);
+        const interrupted = metadata.status === "loading" && !resumes;
+        const stoppedStage = metadata.shotStage === "generating" && !resumes;
+        const stopped = (record: CanvasGenerationRecord) => record.status === "running" && !canResume(record);
+        const stoppedRecords = metadata.generationRecords?.some(stopped);
+        if (!interrupted && !stoppedStage && !stoppedRecords) return node;
+        return {
+            ...node,
+            metadata: {
+                ...metadata,
+                ...(interrupted ? { status: "error", errorDetails: error } : {}),
+                ...(stoppedStage ? { shotStage: "ready" } : {}),
+                ...(stoppedRecords ? {
+                    generationRecords: metadata.generationRecords?.map((record) => stopped(record)
+                        ? { ...record, status: "error", error, finishedAt: undefined }
+                        : record),
+                } : {}),
+            },
+        };
+    });
+}
 
 export function createGenerationRecord(id: string, mode: CanvasGenerationMode, model: string, prompt: string, preflight: CanvasProductionPreflight, estimatedCostUsd?: number): CanvasGenerationRecord {
     return { id, mode, status: "running", model, prompt: prompt.trim().slice(0, 500), startedAt: new Date().toISOString(), warningCount: preflight.issues.filter((item) => item.severity === "warning").length, estimatedCostUsd };
@@ -13,25 +59,35 @@ export function appendGenerationRecord(metadata: CanvasNodeMetadata | undefined,
 }
 
 export function finishGenerationRecord(metadata: CanvasNodeMetadata | undefined, id: string, patch: GenerationRecordOutcome): CanvasNodeMetadata {
-    return { ...metadata, generationRecords: (metadata?.generationRecords || []).map((record) => (record.id === id ? { ...record, status: patch.status, error: patch.error, finishedAt: new Date().toISOString() } : record)) };
+    return { ...metadata, generationRecords: (metadata?.generationRecords || []).map((record) => (record.id === id ? { ...record, status: patch.status, error: patch.error, finishedAt: patch.unmeasured ? undefined : new Date().toISOString() } : record)) };
 }
 
-export function updateCanvasVideoTask(nodes: CanvasNodeData[], nodeId: string, taskId: string, update: (node: CanvasNodeData) => CanvasNodeData, outcome?: GenerationRecordOutcome): CanvasNodeData[] {
+export function updateCanvasVideoTask(nodes: CanvasNodeData[], nodeId: string, task: NonNullable<ReturnType<typeof getCanvasVideoTask>>, update: (node: CanvasNodeData) => CanvasNodeData, outcome: GenerationRecordOutcome): CanvasNodeData[] {
     const target = nodes.find((node) => node.id === nodeId);
-    if (!target || target.metadata?.videoTaskId !== taskId) return nodes;
-    const record = outcome && target.metadata.videoTaskRecord;
+    if (!target) return nodes;
+    const currentTask = getCanvasVideoTask(target);
+    if (!currentTask || currentTask.id !== task.id || currentTask.provider !== task.provider || currentTask.model !== task.model) return nodes;
+    const record = target.metadata?.videoTaskRecord;
+    const shotStage: CanvasShotStage = outcome.status === "success" ? "completed" : "ready";
     return nodes.map((node) => {
         const next = node === target ? update(node) : node;
-        if (!record || !outcome || node.id !== record.nodeId || !next.metadata?.generationRecords?.some(({ id }) => id === record.recordId)) return next;
-        const shotStage: CanvasShotStage = outcome.status === "success" ? "completed" : "ready";
+        const recordId = node.id === record?.nodeId ? record.recordId : undefined;
+        const matchesRecord = recordId && next.metadata?.generationRecords?.some(({ id, mode }) => id === recordId && mode === "video");
+        if (!matchesRecord && !(node === target && next.metadata?.shotId)) return next;
         return {
             ...next,
             metadata: {
-                ...finishGenerationRecord(next.metadata, record.recordId, outcome),
-                ...(next.metadata.shotId ? { shotStage } : {}),
+                ...(matchesRecord ? finishGenerationRecord(next.metadata, recordId, outcome) : next.metadata),
+                ...(next.metadata?.shotId ? { shotStage } : {}),
             },
         };
     });
+}
+
+export function resolveCanvasShotStage(nodes: readonly CanvasNodeData[]): CanvasShotStage {
+    if (nodes.some(({ metadata }) => metadata?.status === "loading" || metadata?.shotStage === "generating")) return "generating";
+    if (nodes.some(({ type, metadata }) => type === "video" && metadata?.content && !metadata.directorRecording)) return "completed";
+    return nodes.some(({ metadata }) => metadata?.shotStage === "ready" || metadata?.shotStage === "completed") ? "ready" : "draft";
 }
 
 function collectGenerationAttempts(nodes: readonly CanvasNodeData[]) {

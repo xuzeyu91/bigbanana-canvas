@@ -58,7 +58,8 @@ export function CanvasNodeListPanel({ nodes, selectedNodeIds, onClose, onFocusNo
             .filter((node) => !node.metadata?.batchRootId)
             .filter((node) => {
                 if (!query) return true;
-                return `${node.title} ${node.metadata?.content || ""} ${node.metadata?.prompt || ""}`.toLowerCase().includes(query);
+                const { content, prompt, composerContent } = node.metadata ?? {};
+                return [node.title, node.type === CanvasNodeType.Text ? content : undefined, prompt, composerContent].some((text) => text?.toLowerCase().includes(query));
             })
             .sort((left, right) => left.position.y - right.position.y || left.position.x - right.position.x);
     }, [keyword, nodes]);
@@ -173,7 +174,7 @@ export function CanvasNodeListPanel({ nodes, selectedNodeIds, onClose, onFocusNo
             {preview?.metadata?.content && (preview.type === CanvasNodeType.Image || preview.type === CanvasNodeType.Video) ? (
                 <figure aria-hidden="true" className="hidden min-w-0 max-w-[360px] flex-1 self-start overflow-hidden rounded-xl border shadow-lg sm:block" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}>
                     {preview.type === CanvasNodeType.Video ? (
-                        <video key={preview.id} src={preview.metadata.content} muted playsInline preload="metadata" className="max-h-[min(45dvh,320px)] w-full object-contain" />
+                        <video key={preview.id} src={preview.metadata.content} muted playsInline preload="auto" className="max-h-[min(45dvh,320px)] w-full object-contain" />
                     ) : (
                         <img src={preview.metadata.content} alt="" className="max-h-[min(45dvh,320px)] w-full object-contain" />
                     )}

@@ -1,5 +1,6 @@
 import { museOmniReferenceError, resolveVideoModelCapabilities, viduReferenceImageError } from "@/lib/video-model-capabilities";
 import { CanvasNodeType, type CanvasGenerationMode, type CanvasNodeData, type CanvasProductionResourceRole, type CanvasShotStage } from "../types";
+import { resolveCanvasShotStage } from "./canvas-generation-records";
 
 export const productionResourceRoles: Array<{ value: CanvasProductionResourceRole; label: string }> = [
     { value: "character", label: "角色" },
@@ -53,7 +54,7 @@ export function buildCanvasShotSummaries(nodes: CanvasNodeData[]): CanvasShotSum
         groups.set(shotId, [...(groups.get(shotId) || []), node]);
     });
     return [...groups.entries()]
-        .map(([id, shotNodes]) => ({ id, title: shotNodes.find((node) => node.metadata?.shotTitle)?.metadata?.shotTitle || "未命名镜头", nodes: shotNodes, stage: resolveShotStage(shotNodes) }))
+        .map(([id, shotNodes]) => ({ id, title: shotNodes.find((node) => node.metadata?.shotTitle)?.metadata?.shotTitle || "未命名镜头", nodes: shotNodes, stage: resolveCanvasShotStage(shotNodes) }))
         .sort((a, b) => a.title.localeCompare(b.title, "zh-CN"));
 }
 
@@ -79,10 +80,4 @@ export function preflightCanvasGeneration({ node, nodes, mode, prompt, model, vi
     }
 
     return { issues, canGenerate: !issues.some((item) => item.severity === "error") };
-}
-
-function resolveShotStage(nodes: CanvasNodeData[]): CanvasShotStage {
-    if (nodes.some((node) => node.metadata?.status === "loading" || node.metadata?.shotStage === "generating")) return "generating";
-    if (nodes.some((node) => node.type === CanvasNodeType.Video && node.metadata?.content && !node.metadata.directorRecording)) return "completed";
-    return nodes.find((node) => node.metadata?.shotStage)?.metadata?.shotStage || "draft";
 }

@@ -87,8 +87,9 @@ export function resolveImageModelCapabilities(model: string): ImageModelCapabili
 }
 
 export function readImageResolutionPreference(value: string | undefined) {
-    const legacyResolution = ({ low: "1k", medium: "2k", high: "4k" } as Record<string, ImageResolution>)[String(value || "").trim().toLowerCase()] || value;
-    return imageResolutionOptions.find((option) => option.value === legacyResolution)?.value;
+    const normalized = String(value || "").trim().toLowerCase();
+    const resolution = ({ low: "1k", medium: "2k", high: "4k" } as Record<string, ImageResolution>)[normalized] || normalized;
+    return imageResolutionOptions.find((option) => option.value === resolution)?.value;
 }
 
 export function normalizeImageResolution(value: string | undefined, model: string): ImageResolution {
