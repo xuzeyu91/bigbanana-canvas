@@ -4,6 +4,7 @@ import test from "node:test";
 import { connectionsForCopy, remapCopiedConnections } from "./canvas-connections.ts";
 import { buildCanvasShotGenerationSummaries, getRecentCanvasGenerationRecords, updateCanvasVideoTask } from "./canvas-generation-records.ts";
 import { assignCanvasVisualGroup, cloneCanvasNodes, collectCanvasVisualGroups, groupableCanvasSelection, withCanvasBatchChildren } from "./canvas-groups.ts";
+import { adjustPanoramaView, defaultPanoramaView, fitPanoramaFrameSize, fitPanoramaTextureSize, isEquirectangularSize } from "./canvas-panorama.ts";
 import { createCanvasSaveQueue } from "./canvas-save-queue.ts";
 import { fitCanvasBounds, fitCanvasNodeBounds } from "./canvas-viewport.ts";
 import { resolveVideoFrameTime } from "./canvas-video-frame.ts";
@@ -12,6 +13,27 @@ import { createPreferenceFile, parsePreferenceFile } from "../../../../services/
 import type { CanvasGenerationRecord, CanvasNodeData } from "../types";
 
 const connection = (id: string, fromNodeId: string, toNodeId: string) => ({ id, fromNodeId, toNodeId });
+
+test("全景仅接受 2:1 原图，超出设备纹理上限时保持比例", () => {
+    assert.equal(isEquirectangularSize(8192, 4096), true);
+    assert.equal(isEquirectangularSize(1920, 1080), false);
+    assert.equal(isEquirectangularSize(0, 0), false);
+    assert.deepEqual(fitPanoramaTextureSize(8192, 16384), { width: 4096, height: 2048 });
+    assert.deepEqual(fitPanoramaTextureSize(4096, 1535), { width: 1534, height: 767 });
+    assert.deepEqual(fitPanoramaTextureSize(1024, 4096), { width: 1024, height: 512 });
+});
+
+test("取景缓冲区在小窗和高 DPI 下都生成 16:9，输出上限为 1920×1080", () => {
+    assert.deepEqual(fitPanoramaFrameSize(347, 1.25), { width: 432, height: 243 });
+    assert.deepEqual(fitPanoramaFrameSize(320, 3), { width: 640, height: 360 });
+    assert.deepEqual(fitPanoramaFrameSize(1500, 2), { width: 1920, height: 1080 });
+});
+
+test("全景可向两侧越过接缝，仰俯与变焦不会越界", () => {
+    const next = adjustPanoramaView(defaultPanoramaView, { yaw: -370, pitch: 95, fov: -150 });
+    assert.deepEqual(next, { yaw: 350, pitch: 85, fov: 30 });
+    assert.deepEqual(adjustPanoramaView(next, { yaw: 30, pitch: -200, fov: 80 }), { yaw: 20, pitch: -85, fov: 85 });
+});
 
 test("复制节点会带上来自选区外的入边", () => {
     const connections = [connection("a", "source", "selected"), connection("b", "selected", "other"), connection("c", "x", "y")];

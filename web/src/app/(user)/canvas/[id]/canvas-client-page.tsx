@@ -32,6 +32,7 @@ import { ActiveConnectionPath, ConnectionPath } from "../components/canvas-conne
 import { CanvasConfigComposer } from "../components/canvas-config-composer";
 import { CanvasConfigNodePanel } from "../components/canvas-config-node-panel";
 import { CanvasGroupFrame } from "../components/canvas-group-frame";
+import { CanvasMediaPreview } from "../components/canvas-media-preview";
 import { CANVAS_AGENT_PANEL_MOTION_MS, CanvasAssistantPanel } from "../components/canvas-assistant-panel";
 import { CanvasNodeContextMenu } from "../components/canvas-context-menu";
 import { CanvasNodeAngleDialog, type CanvasImageAngleParams } from "../components/canvas-node-angle-dialog";
@@ -1861,6 +1862,22 @@ function InfiniteCanvasPage() {
         saveAs(node.metadata.content, `canvas-${node.type}-${node.id}.${node.type === CanvasNodeType.Video ? "mp4" : node.type === CanvasNodeType.Audio ? audioExtension(node.metadata.mimeType) : imageExtension(node.metadata.content)}`);
     }, []);
 
+    const appendCapturedImage = useCallback((node: CanvasNodeData, image: UploadedImage, title: string) => {
+        const size = fitNodeSize(image.width, image.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
+        const id = nanoid();
+        const x = node.position.x + node.width + 96;
+        let y = node.position.y + node.height / 2 - size.height / 2;
+        while (nodesRef.current.some((item) => item.id !== node.id && item.position.x < x + size.width && item.position.x + item.width > x && item.position.y < y + size.height && item.position.y + item.height > y)) {
+            y += size.height + 24;
+        }
+        const child: CanvasNodeData = { id, type: CanvasNodeType.Image, title, position: { x, y }, ...size, metadata: imageMetadata(image) };
+        setNodes((prev) => [...prev, child]);
+        setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: node.id, toNodeId: id }]);
+        setSelectedNodeIds(new Set([id]));
+        setSelectedConnectionId(null);
+        setDialogNodeId(id);
+    }, []);
+
     const captureVideoNodeFrame = useCallback(
         async (nodeId: string, position: VideoFramePosition) => {
             setContextMenu(null);
@@ -1873,27 +1890,8 @@ function InfiniteCanvasPage() {
             const hide = message.loading("正在截取画面…", 0);
             try {
                 const image = await uploadImage(await captureVideoFrame(node.metadata.content, position, video.currentTime));
-                const size = fitNodeSize(image.width, image.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
-                const id = nanoid();
-                const x = node.position.x + node.width + 96;
-                let y = node.position.y + node.height / 2 - size.height / 2;
-                while (nodesRef.current.some((item) => item.id !== node.id && item.position.x < x + size.width && item.position.x + item.width > x && item.position.y < y + size.height && item.position.y + item.height > y)) {
-                    y += size.height + 24;
-                }
                 const label = position === "first" ? "首帧" : position === "last" ? "尾帧" : "当前帧";
-                const child: CanvasNodeData = {
-                    id,
-                    type: CanvasNodeType.Image,
-                    title: `${node.title || "视频"} · ${label}`,
-                    position: { x, y },
-                    ...size,
-                    metadata: imageMetadata(image),
-                };
-                setNodes((prev) => [...prev, child]);
-                setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: node.id, toNodeId: id }]);
-                setSelectedNodeIds(new Set([id]));
-                setSelectedConnectionId(null);
-                setDialogNodeId(id);
+                appendCapturedImage(node, image, `${node.title || "视频"} · ${label}`);
                 message.success("已生成图片节点");
             } catch (error) {
                 message.error(error instanceof Error ? error.message : "无法截取该画面，请重试");
@@ -1901,7 +1899,24 @@ function InfiniteCanvasPage() {
                 hide();
             }
         },
-        [message],
+        [appendCapturedImage, message],
+    );
+
+    const capturePanoramaNodeFrame = useCallback(
+        async (source: CanvasNodeData, frame: Blob, signal: AbortSignal) => {
+            signal.throwIfAborted();
+            const image = await uploadImage(frame);
+            const node = nodesRef.current.find((item) => item.id === source.id && item.type === CanvasNodeType.Image && item.metadata?.content === source.metadata?.content);
+            if (signal.aborted || !node) {
+                await deleteStoredImages([image.storageKey]);
+                signal.throwIfAborted();
+                throw new Error("原图片已更换或删除，请重新打开全景。");
+            }
+            commitCanvasHistory(createHistoryEntry());
+            appendCapturedImage(node, image, `${node.title || "全景"} · 取景截图`);
+            message.success("已保存取景截图到画布");
+        },
+        [appendCapturedImage, commitCanvasHistory, createHistoryEntry, message],
     );
 
     const exportSelectedNodes = useCallback(async () => {
@@ -3490,30 +3505,9 @@ function InfiniteCanvasPage() {
 
                 {angleNode?.metadata?.content ? <CanvasNodeAngleDialog dataUrl={angleNode.metadata.content} open={Boolean(angleNode)} onClose={() => setAngleNodeId(null)} onConfirm={(params) => void generateAngleNode(angleNode!, params)} /> : null}
 
-                <Modal
-                    title={previewNode?.type === CanvasNodeType.Video ? "视频预览" : "图片详情"}
-                    open={Boolean(previewNode?.metadata?.content)}
-                    centered
-                    onCancel={() => setPreviewNodeId(null)}
-                    footer={null}
-                    width="auto"
-                    styles={{ body: { padding: 0, display: "flex", justifyContent: "center", alignItems: "center", maxHeight: "80vh" } }}
-                >
-                    {previewNode?.metadata?.content ? (
-                        previewNode.type === CanvasNodeType.Video ? (
-                            <video
-                                src={previewNode.metadata.content}
-                                controls
-                                playsInline
-                                aria-label={previewNode.title || "视频"}
-                                className="max-h-[80vh] max-w-full object-contain"
-                                onError={() => message.warning("无法播放该视频，请确认文件完整且格式受浏览器支持。")}
-                            />
-                        ) : (
-                            <img src={previewNode.metadata.content} alt={previewNode.title || "图片"} className="max-h-[80vh] max-w-full object-contain" />
-                        )
-                    ) : null}
-                </Modal>
+                {previewNode?.metadata?.content ? (
+                    <CanvasMediaPreview key={previewNode.id} node={previewNode} source={previewNode.metadata.content} onClose={() => setPreviewNodeId(null)} onCapture={capturePanoramaNodeFrame} />
+                ) : null}
 
                 <Modal
                     title="清空画布？"
