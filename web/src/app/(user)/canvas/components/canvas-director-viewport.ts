@@ -1,6 +1,6 @@
 import {
-    BoxGeometry, Color, CylinderGeometry, DirectionalLight, GridHelper, Group, HemisphereLight, MathUtils,
-    Mesh, MeshStandardMaterial, PerspectiveCamera, PlaneGeometry, Scene, SphereGeometry, WebGLRenderer,
+    BoxGeometry, Color, CylinderGeometry, DirectionalLight, EquirectangularReflectionMapping, GridHelper, Group, HemisphereLight, MathUtils,
+    Mesh, MeshStandardMaterial, PerspectiveCamera, PlaneGeometry, Scene, SphereGeometry, type Texture, WebGLRenderer,
 } from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { TransformControls } from "three/addons/controls/TransformControls.js";
@@ -8,6 +8,7 @@ import { TransformControls } from "three/addons/controls/TransformControls.js";
 import type { CanvasTheme } from "@/lib/canvas-theme";
 import { directorFieldLimits, type DirectorObject, type DirectorObjectKind, type DirectorPosition, type DirectorScene } from "../utils/canvas-director-scene";
 import { encodeCanvasPng, fitCanvasFrameSize } from "../utils/canvas-frame";
+import { createPanoramaTexture, decodePanoramaImage } from "../utils/canvas-panorama-texture";
 
 export function createDirectorViewport(host: HTMLElement, onMove: (id: string, position: DirectorPosition) => void, onError: (error: unknown) => void) {
     const canvas = document.createElement("canvas");
@@ -63,6 +64,7 @@ export function createDirectorViewport(host: HTMLElement, onMove: (id: string, p
 
     const models = new Map<string, { kind: DirectorObjectKind; group: Group }>();
     let usingShot = false;
+    let backdrop: Texture | undefined;
     let frame = 0;
 
     function makeModel(kind: DirectorObjectKind, id: string) {
@@ -148,6 +150,14 @@ export function createDirectorViewport(host: HTMLElement, onMove: (id: string, p
         onError(error);
     }
 
+    function setBackdrop(texture?: Texture) {
+        backdrop?.dispose();
+        backdrop = texture;
+        scene.background = texture ?? background;
+        floor.visible = !texture;
+        renderSoon();
+    }
+
     const observer = new ResizeObserver(renderSoon);
     observer.observe(host);
     canvas.addEventListener("webglcontextlost", onContextLost);
@@ -167,6 +177,7 @@ export function createDirectorViewport(host: HTMLElement, onMove: (id: string, p
         transform.dispose();
         orbit.dispose();
         grid.dispose();
+        backdrop?.dispose();
         Object.values(geometry).forEach((item) => item.dispose());
         Object.values(materials).forEach((item) => item.dispose());
         renderer.dispose();
@@ -213,6 +224,17 @@ export function createDirectorViewport(host: HTMLElement, onMove: (id: string, p
             materials.floor.color.set(theme.node.faint);
             grid.material.color.set(theme.node.muted);
             renderSoon();
+        },
+        async loadBackdrop(source: string, signal: AbortSignal) {
+            const image = await decodePanoramaImage(source, signal);
+            signal.throwIfAborted();
+            controller.signal.throwIfAborted();
+            const texture = createPanoramaTexture(image, renderer.capabilities.maxTextureSize);
+            texture.mapping = EquirectangularReflectionMapping;
+            setBackdrop(texture);
+        },
+        clearBackdrop() {
+            if (!controller.signal.aborted) setBackdrop();
         },
         reset: () => orbit.reset(),
         capture() {

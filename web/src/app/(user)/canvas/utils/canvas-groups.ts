@@ -83,6 +83,7 @@ export function cloneCanvasNodes(nodes: CanvasNodeData[], offset: Position, crea
                 batchRootId: remap(metadata.batchRootId),
                 batchChildIds: metadata.batchChildIds?.map(remap).filter((childId): childId is string => childId !== undefined),
                 primaryImageId: remap(metadata.primaryImageId),
+                ...(metadata.directorBackgroundId ? { directorBackgroundId: remap(metadata.directorBackgroundId) ?? metadata.directorBackgroundId } : {}),
                 generationRecords: undefined,
                 videoTaskRecord: undefined,
             } : undefined,

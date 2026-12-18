@@ -47,6 +47,7 @@ export type CanvasNodeMetadata = {
     fontSize?: number;
     markdownPreview?: boolean;
     directorScene?: DirectorScene;
+    directorBackgroundId?: string;
     generationMode?: CanvasGenerationMode;
     generationType?: CanvasImageGenerationType;
     model?: string;

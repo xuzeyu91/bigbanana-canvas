@@ -7,6 +7,7 @@ export type DirectorObject = DirectorPosition & { id: string; name: string; yaw:
     | { kind: "camera"; pitch: number; fov: number }
 );
 export type DirectorScene = readonly DirectorObject[];
+export type DirectorOrbitCamera = Omit<Extract<DirectorObject, { kind: "camera" }>, "id">;
 
 export const directorFieldLimits = {
     x: { min: -30, max: 30 },
@@ -18,11 +19,11 @@ export const directorFieldLimits = {
     scale: { min: 0.25, max: 5 },
 } as const;
 
+export const maxDirectorOrbitCameras = 12;
+
 export function createDirectorObject(scene: DirectorScene, kind: DirectorObjectKind, id: string): DirectorObject {
     const names = new Set(scene.map((item) => item.name));
-    let number = 1;
-    let name = `${directorObjectLabels[kind]} ${number}`;
-    while (names.has(name)) name = `${directorObjectLabels[kind]} ${++number}`;
+    const name = nextObjectName(names, directorObjectLabels[kind]);
     const isCamera = kind === "camera";
     const y = isCamera ? 2.6 : 0;
     const z = isCamera ? 6 : kind === "prop" ? -1 : 0;
@@ -47,6 +48,36 @@ export function editDirectorObject(scene: DirectorScene, id: string, edit: (obje
     return scene.map((object, i) => (i === index ? next : object));
 }
 
+export function planDirectorOrbit(scene: DirectorScene, targetId: string, distance: number | null, height: number | null, count: number | null): { cameras: DirectorOrbitCamera[] } | { error: string } {
+    const target = scene.find((object) => object.id === targetId);
+    if (!target || target.kind === "camera") return { error: "请选择一个角色或道具作为环绕目标。" };
+    if (distance === null || !Number.isFinite(distance) || distance <= 0) return { error: "环绕距离必须大于 0。" };
+    if (height === null || !Number.isFinite(height)) return { error: "请输入相对目标中心的机位高度。" };
+    if (count === null || !Number.isInteger(count) || count < 1 || count > maxDirectorOrbitCameras) return { error: `机位数量须为 1–${maxDirectorOrbitCameras} 的整数。` };
+
+    const y = target.y + (target.kind === "actor" ? 0.9 : 0.4) * target.scale + height;
+    const pitch = -Math.atan2(height, distance) * 180 / Math.PI;
+    if (!fitsField(y, "y") || !fitsField(pitch, "pitch")) return { error: "机位高度或俯仰超出场景范围，请调整相对高度或距离。" };
+    const names = new Set(scene.map(({ name }) => name));
+    const cameras = Array.from({ length: count }, (_, index): DirectorOrbitCamera => {
+        const angle = 2 * Math.PI * index / count;
+        const yaw = 360 * index / count;
+        const name = nextObjectName(names, `${target.name} · 环绕`);
+        names.add(name);
+        return {
+            kind: "camera", name,
+            x: target.x + Math.sin(angle) * distance,
+            y,
+            z: target.z + Math.cos(angle) * distance,
+            yaw: yaw > 180 ? yaw - 360 : yaw,
+            pitch, fov: 50,
+        };
+    });
+    return cameras.every(({ x, z }) => fitsField(x, "x") && fitsField(z, "z"))
+        ? { cameras }
+        : { error: "部分机位超出场景范围，请缩短环绕距离或移动目标。" };
+}
+
 export function isDirectorScene(value: unknown): value is DirectorScene {
     if (!Array.isArray(value)) return false;
     const ids = new Set<string>();
@@ -59,6 +90,12 @@ export function isDirectorScene(value: unknown): value is DirectorScene {
             ? "pitch" in object && fitsField(object.pitch, "pitch") && "fov" in object && fitsField(object.fov, "fov")
             : (object.kind === "actor" || object.kind === "prop") && "scale" in object && fitsField(object.scale, "scale");
     });
+}
+
+function nextObjectName(names: Set<string>, prefix: string) {
+    let number = 1;
+    while (names.has(`${prefix} ${number}`)) number++;
+    return `${prefix} ${number}`;
 }
 
 function fitsField(value: unknown, field: keyof typeof directorFieldLimits) {

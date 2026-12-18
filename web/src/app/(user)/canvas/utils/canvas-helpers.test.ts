@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { PerspectiveCamera, Vector3 } from "three";
 
-import { connectionsForCopy, remapCopiedConnections } from "./canvas-connections.ts";
-import { createDirectorObject, defaultDirectorScene, editDirectorObject, isDirectorScene } from "./canvas-director-scene.ts";
+import { connectionsForCopy, findRetrySourceNode, remapCopiedConnections } from "./canvas-connections.ts";
+import { createDirectorObject, defaultDirectorScene, editDirectorObject, isDirectorScene, planDirectorOrbit } from "./canvas-director-scene.ts";
 import { fitCanvasFrameSize } from "./canvas-frame.ts";
 import { buildCanvasShotGenerationSummaries, getRecentCanvasGenerationRecords, updateCanvasVideoTask } from "./canvas-generation-records.ts";
 import { assignCanvasVisualGroup, cloneCanvasNodes, collectCanvasVisualGroups, groupableCanvasSelection, withCanvasBatchChildren } from "./canvas-groups.ts";
@@ -64,6 +65,22 @@ const frameNode = (id: string, x: number, patch?: Partial<CanvasNodeData>): Canv
 });
 const indexNodes = (nodes: CanvasNodeData[]) => new Map(nodes.map((node) => [node.id, node]));
 
+test("使用导演台截图生成后，重试不会沿背景连线继承无关的模型配置", () => {
+    const backdropConfig = frameNode("backdrop-config", 0, { type: "config" as CanvasNodeData["type"] });
+    const resultConfig = frameNode("result-config", 0, { type: "config" as CanvasNodeData["type"] });
+    const desk = frameNode("desk", 0, { type: "director-desk" as CanvasNodeData["type"] });
+    const nodes = [backdropConfig, resultConfig, desk, frameNode("backdrop", 0), frameNode("capture", 0), frameNode("result", 0)];
+    const connections = [
+        connection("a", backdropConfig.id, "backdrop"),
+        connection("b", "backdrop", desk.id),
+        connection("c", desk.id, "capture"),
+        connection("d", "capture", "result"),
+    ];
+    assert.equal(findRetrySourceNode("result", nodes, connections), null);
+    assert.equal(findRetrySourceNode("backdrop", nodes, connections), backdropConfig);
+    assert.equal(findRetrySourceNode("result", nodes, [...connections, connection("e", resultConfig.id, "result")]), resultConfig);
+});
+
 test("导演台副本移动机位后能重新读取，原场景不变", () => {
     const source = frameNode("desk", 0, { type: "director-desk" as CanvasNodeData["type"], metadata: { directorScene: defaultDirectorScene } });
     const [copy] = cloneCanvasNodes([source], { x: 36, y: 36 }, () => "desk-copy").copies;
@@ -91,6 +108,61 @@ test("导演台新增对象有独立名称及位置；拒绝无效机位参数�
     assert.ok(camera);
     assert.equal(isDirectorScene([{ ...camera, fov: 170 }]), false);
     assert.equal(isDirectorScene([{ ...camera, x: "4" }]), false);
+});
+
+test("环绕机位等距分布且都对准移动和缩放后的目标，保留已有机位的名称", () => {
+    const prop = { ...createDirectorObject([], "prop", "table"), x: 3, y: 2, z: -4, scale: 2, name: "桌子" };
+    const existing = { ...createDirectorObject([], "camera", "old"), name: "桌子 · 环绕 1" };
+    const scene = [prop, existing];
+    const plan = planDirectorOrbit(scene, prop.id, 5, -1, 5);
+    assert.ok("cameras" in plan);
+    assert.equal(plan.cameras.length, 5);
+    assert.equal(new Set([existing.name, ...plan.cameras.map(({ name }) => name)]).size, 6);
+    const center = new Vector3(3, 2.8, -4);
+    const camera = new PerspectiveCamera();
+    const directions = plan.cameras.map((pose) => {
+        assert.ok(Math.abs(Math.hypot(pose.x - center.x, pose.z - center.z) - 5) < 1e-9);
+        assert.ok(Math.abs(pose.y - 1.8) < 1e-9);
+        camera.position.set(pose.x, pose.y, pose.z);
+        camera.rotation.set(pose.pitch * Math.PI / 180, pose.yaw * Math.PI / 180, 0, "YXZ");
+        const towardTarget = center.clone().sub(camera.position).normalize();
+        assert.ok(camera.getWorldDirection(new Vector3()).dot(towardTarget) > 1 - 1e-10);
+        return new Vector3(pose.x - center.x, 0, pose.z - center.z).normalize();
+    });
+    directions.forEach((direction, i) => assert.ok(Math.abs(direction.dot(directions[(i + 1) % directions.length]) - Math.cos(2 * Math.PI / 5)) < 1e-9));
+});
+
+test("环绕布局拒绝缺失目标、不合法参数和部分机位越界，不生成一部分机位", () => {
+    const actor = { ...defaultDirectorScene[0], x: 29 };
+    const scene = [actor, defaultDirectorScene[1]];
+    for (const [result, expected] of [
+        [planDirectorOrbit(scene, defaultDirectorScene[1].id, 5, 1, 4), /角色或道具/],
+        [planDirectorOrbit(scene, actor.id, 0, 1, 4), /距离/],
+        [planDirectorOrbit(scene, actor.id, 0.5, 1, 2.5), /数量/],
+        [planDirectorOrbit(scene, actor.id, 0.5, 1, 13), /数量/],
+        [planDirectorOrbit(scene, actor.id, 0.5, -2, 4), /高度/],
+        [planDirectorOrbit(scene, actor.id, 5, 1, 4), /超出场景/],
+    ] as const) {
+        assert.ok("error" in result);
+        assert.match(result.error, expected);
+    }
+});
+
+test("复制导演台保留外部背景，连同背景复制时同时重映射背景与输入连线", () => {
+    const image = frameNode("panorama", 0);
+    const desk = frameNode("desk", 200, { type: "director-desk" as CanvasNodeData["type"], metadata: { directorBackgroundId: image.id } });
+    const incoming = [connection("edge", image.id, desk.id)];
+    for (const originals of [[desk], [image, desk]]) {
+        const { copies, idMap } = cloneCanvasNodes(originals, { x: 20, y: 20 }, (() => {
+            let id = 0;
+            return () => `copy-${++id}`;
+        })());
+        const [copiedLink] = remapCopiedConnections(connectionsForCopy(incoming, new Set(originals.map(({ id }) => id))), idMap, () => "copied-edge");
+        const copiedDesk = copies.find(({ id }) => id === idMap.get(desk.id));
+        assert.equal(copiedDesk?.metadata?.directorBackgroundId, idMap.get(image.id) ?? image.id);
+        assert.equal(copiedDesk?.metadata?.directorBackgroundId, copiedLink.fromNodeId);
+        assert.equal(copiedDesk?.id, copiedLink.toNodeId);
+    }
 });
 
 test("打组不改变节点位置或镜头归属；批次按主图选择，解散仅解除布局关系", () => {

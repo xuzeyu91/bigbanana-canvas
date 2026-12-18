@@ -24,7 +24,7 @@ import { useThemeStore } from "@/stores/use-theme-store";
 import { cropDataUrl, splitDataUrl, upscaleDataUrl } from "../utils/canvas-image-data";
 import { defaultDirectorScene, type DirectorScene } from "../utils/canvas-director-scene";
 import { fitNodeSize, nodeSizeFromRatio } from "../utils/canvas-node-size";
-import { connectionsForCopy, remapCopiedConnections } from "../utils/canvas-connections";
+import { connectionsForCopy, findRetrySourceNode, remapCopiedConnections } from "../utils/canvas-connections";
 import { assignCanvasVisualGroup, cloneCanvasNodes, collectCanvasVisualGroups, getCanvasNodeBounds, groupableCanvasSelection, withCanvasBatchChildren } from "../utils/canvas-groups";
 import { fitCanvasBounds, fitCanvasNodeBounds } from "../utils/canvas-viewport";
 import { captureVideoFrame, type VideoFramePosition } from "../utils/canvas-video-frame";
@@ -868,6 +868,11 @@ function InfiniteCanvasPage() {
     const previewNode = previewNodeId ? nodeById.get(previewNodeId) || null : null;
     const directorDeskNode = directorDeskNodeId ? nodeById.get(directorDeskNodeId) : undefined;
     const directorDeskOpen = directorDeskNode?.type === CanvasNodeType.DirectorDesk;
+    const directorBackgroundImages = directorDeskOpen ? connections.flatMap((connection) => {
+        if (connection.toNodeId !== directorDeskNode.id) return [];
+        const image = nodeById.get(connection.fromNodeId);
+        return image?.type === CanvasNodeType.Image ? [image] : [];
+    }) : [];
     const hasMultipleSelectedNodes = selectedNodeIds.size > 1;
     const activeNodeId = hasMultipleSelectedNodes ? null : hoveredNodeId || (selectedNodeIds.size === 1 ? Array.from(selectedNodeIds)[0] : null);
     const batchChildCountById = useMemo(() => {
@@ -1523,6 +1528,9 @@ function InfiniteCanvasPage() {
                 if (dropTarget.nodeId) {
                     connectNodes(currentConnection, dropTarget.nodeId);
                     setConnecting(null);
+                } else if (nodesRef.current.find((node) => node.id === currentConnection.nodeId)?.type === CanvasNodeType.DirectorDesk) {
+                    setConnecting(null);
+                    message.info("请将导演台左侧输入连到已有的全景图片节点。");
                 } else if (dropTarget.isNearNode) {
                     setConnecting(null);
                 } else {
@@ -1531,7 +1539,7 @@ function InfiniteCanvasPage() {
                 }
             }
         },
-        [connectNodes, finishNodeDrag, getConnectionDropTarget, screenToCanvas, setConnecting],
+        [connectNodes, finishNodeDrag, getConnectionDropTarget, message, screenToCanvas, setConnecting],
     );
 
     useEffect(() => {
@@ -1841,7 +1849,8 @@ function InfiniteCanvasPage() {
         setNodes((prev) => prev.map((node) => (node.id === nodeId ? applyNodeConfigPatch(node, patch) : node)));
     }, []);
 
-    const handleDirectorSceneChange = useCallback((nodeId: string, edit: (scene: DirectorScene) => DirectorScene) => {
+    const handleDirectorSceneChange = useCallback((nodeId: string, edit: (scene: DirectorScene) => DirectorScene, commitPrevious = false) => {
+        if (commitPrevious) commitCanvasHistory(createHistoryEntry());
         setNodes((nodes) => {
             const index = nodes.findIndex((node) => node.id === nodeId && node.type === CanvasNodeType.DirectorDesk);
             if (index === -1) return nodes;
@@ -1853,7 +1862,22 @@ function InfiniteCanvasPage() {
             next[index] = { ...node, metadata: { ...node.metadata, directorScene } };
             return next;
         });
-    }, []);
+    }, [commitCanvasHistory, createHistoryEntry]);
+
+    const handleDirectorBackgroundChange = useCallback((nodeId: string, imageId?: string) => {
+        const director = nodesRef.current.find((node) => node.id === nodeId && node.type === CanvasNodeType.DirectorDesk);
+        if (!director) {
+            message.error("导演台节点已删除，无法调整背景。");
+            return;
+        }
+        if (imageId && (!nodesRef.current.some((node) => node.id === imageId && node.type === CanvasNodeType.Image) || !connectionsRef.current.some((edge) => edge.fromNodeId === imageId && edge.toNodeId === nodeId))) {
+            message.error("所选背景图已断开，请重新连线。");
+            return;
+        }
+        if (director.metadata?.directorBackgroundId === imageId) return;
+        commitCanvasHistory(createHistoryEntry());
+        setNodes((nodes) => nodes.map((node) => node.id === nodeId ? { ...node, metadata: { ...node.metadata, directorBackgroundId: imageId } } : node));
+    }, [commitCanvasHistory, createHistoryEntry, message]);
 
     const updateProductionMetadata = useCallback((ids: Set<string>, patch: Partial<CanvasNodeMetadata>) => {
         if (!ids.size) return;
@@ -3565,7 +3589,7 @@ function InfiniteCanvasPage() {
 
                 {directorDeskOpen ? (
                     <Modal title="3D 导演台" open centered width={1160} footer={null} mask={{ closable: false }} onCancel={() => setDirectorDeskNodeId(null)}>
-                        <CanvasDirectorDesk key={directorDeskNode.id} node={directorDeskNode} onSceneChange={handleDirectorSceneChange} onCapture={captureDirectorNodeFrame} />
+                        <CanvasDirectorDesk key={directorDeskNode.id} node={directorDeskNode} backgroundImages={directorBackgroundImages} onSceneChange={handleDirectorSceneChange} onBackgroundChange={handleDirectorBackgroundChange} onCapture={captureDirectorNodeFrame} />
                     </Modal>
                 ) : null}
 
@@ -3997,12 +4021,16 @@ function normalizeConnection(firstNodeId: string, secondNodeId: string, nodes: C
     const first = nodes.find((node) => node.id === firstNodeId);
     const second = nodes.find((node) => node.id === secondNodeId);
     if (!first || !second || first.id === second.id) return null;
-    if (first.type === CanvasNodeType.DirectorDesk || second.type === CanvasNodeType.DirectorDesk) return null;
+    const from = firstHandleType === "source" ? first : second;
+    const to = firstHandleType === "source" ? second : first;
+    if (from.type === CanvasNodeType.DirectorDesk || to.type === CanvasNodeType.DirectorDesk) {
+        return from.type === CanvasNodeType.Image && to.type === CanvasNodeType.DirectorDesk ? { fromNodeId: from.id, toNodeId: to.id } : null;
+    }
     if (first.type === CanvasNodeType.Config && second.type === CanvasNodeType.Config) return null;
     if (second.type === CanvasNodeType.Config) return { fromNodeId: first.id, toNodeId: second.id };
     if (first.type === CanvasNodeType.Config && firstHandleType === "target") return { fromNodeId: second.id, toNodeId: first.id };
     if (first.type === CanvasNodeType.Config) return { fromNodeId: first.id, toNodeId: second.id };
-    return firstHandleType === "target" ? { fromNodeId: second.id, toNodeId: first.id } : { fromNodeId: first.id, toNodeId: second.id };
+    return { fromNodeId: from.id, toNodeId: to.id };
 }
 
 function getVideoReferenceLimitError(connection: Pick<CanvasConnection, "fromNodeId" | "toNodeId">, nodes: CanvasNodeData[], connections: CanvasConnection[], config: AiConfig) {
@@ -4108,20 +4136,6 @@ function connectionMayEnterViewport(from: CanvasNodeData, to: CanvasNodeData, vi
 
 function isGenerationCanceled(error: unknown) {
     return error instanceof Error && (error.message === "请求已取消" || error.name === "AbortError");
-}
-
-function findRetrySourceNode(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
-    const queue = connections.filter((connection) => connection.toNodeId === nodeId).map((connection) => connection.fromNodeId);
-    const visited = new Set<string>();
-    while (queue.length) {
-        const id = queue.shift()!;
-        if (visited.has(id)) continue;
-        visited.add(id);
-        const node = nodes.find((item) => item.id === id);
-        if (node?.type === CanvasNodeType.Config) return node;
-        connections.filter((connection) => connection.toNodeId === id).forEach((connection) => queue.push(connection.fromNodeId));
-    }
-    return null;
 }
 
 function sourceNodeReferenceImages(node: CanvasNodeData | null) {

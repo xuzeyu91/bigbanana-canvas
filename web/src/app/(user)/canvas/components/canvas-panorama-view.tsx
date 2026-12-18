@@ -3,10 +3,11 @@
 import { useEffect, useRef, useState } from "react";
 import { App, Button } from "antd";
 import { Camera, Minus, Plus, RotateCcw } from "lucide-react";
-import { MathUtils, Mesh, MeshBasicMaterial, PerspectiveCamera, RepeatWrapping, Scene, SphereGeometry, SRGBColorSpace, Texture, WebGLRenderer } from "three";
+import { MathUtils, Mesh, MeshBasicMaterial, PerspectiveCamera, Scene, SphereGeometry, type Texture, WebGLRenderer } from "three";
 
 import { encodeCanvasPng, fitCanvasFrameSize } from "../utils/canvas-frame";
-import { adjustPanoramaView, defaultPanoramaView, fitPanoramaTextureSize, isEquirectangularSize, type PanoramaView } from "../utils/canvas-panorama";
+import { adjustPanoramaView, defaultPanoramaView, type PanoramaView } from "../utils/canvas-panorama";
+import { createPanoramaTexture, decodePanoramaImage } from "../utils/canvas-panorama-texture";
 
 type Props = {
     source: string;
@@ -46,7 +47,6 @@ export default function CanvasPanoramaView({ source, onBack, onCapture }: Props)
 
         const controller = new AbortController();
         const { signal } = controller;
-        const image = new Image();
         const scene = new Scene();
         const camera = new PerspectiveCamera(defaultPanoramaView.fov, 16 / 9, 0.01, 10);
         let view = defaultPanoramaView;
@@ -66,7 +66,6 @@ export default function CanvasPanoramaView({ source, onBack, onCapture }: Props)
             canvas.removeEventListener("webglcontextlost", onContextLost);
             cancelAnimationFrame(frame);
             observer?.disconnect();
-            image.removeAttribute("src");
             material?.dispose();
             geometry?.dispose();
             texture?.dispose();
@@ -119,24 +118,13 @@ export default function CanvasPanoramaView({ source, onBack, onCapture }: Props)
         }
 
         async function load() {
-            image.crossOrigin = "anonymous";
-            image.src = source;
             try {
-                await image.decode();
-            } catch (error) {
-                fail(new Error("无法读取全景原图。若为外链，请先下载后作为本地图片导入。", { cause: error }));
-                return;
-            }
-            if (signal.aborted) return;
-            try {
-                if (!isEquirectangularSize(image.naturalWidth, image.naturalHeight)) throw new Error("全景查看需要 2:1 等距柱状图片。");
+                const image = await decodePanoramaImage(source, signal);
+                signal.throwIfAborted();
                 const context = canvas.getContext("webgl2", { alpha: false, antialias: true });
                 if (!context) throw new Error("当前设备无法使用 WebGL 2，仍可返回查看普通图片。");
                 renderer = new WebGLRenderer({ canvas, context });
-                texture = new Texture(fitTexture(image, renderer.capabilities.maxTextureSize));
-                texture.colorSpace = SRGBColorSpace;
-                texture.wrapS = RepeatWrapping;
-                texture.needsUpdate = true;
+                texture = createPanoramaTexture(image, renderer.capabilities.maxTextureSize);
                 geometry = new SphereGeometry(1, 64, 32).scale(-1, 1, 1);
                 material = new MeshBasicMaterial({ map: texture });
                 scene.add(new Mesh(geometry, material));
@@ -235,16 +223,4 @@ export default function CanvasPanoramaView({ source, onBack, onCapture }: Props)
             </div>
         </div>
     );
-}
-
-function fitTexture(image: HTMLImageElement, maxTextureSize: number) {
-    const size = fitPanoramaTextureSize(image.naturalWidth, maxTextureSize);
-    if (size.width === image.naturalWidth) return image;
-    const canvas = document.createElement("canvas");
-    canvas.width = size.width;
-    canvas.height = size.height;
-    const context = canvas.getContext("2d");
-    if (!context) throw new Error("无法缩放全景原图，请导入较小的图片。");
-    context.drawImage(image, 0, 0, size.width, size.height);
-    return canvas;
 }

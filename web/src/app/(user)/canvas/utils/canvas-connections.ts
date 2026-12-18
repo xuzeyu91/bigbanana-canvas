@@ -1,4 +1,4 @@
-import type { CanvasConnection } from "../types";
+import type { CanvasConnection, CanvasNodeData } from "../types";
 
 export type ConnectionIdFactory = () => string;
 
@@ -23,4 +23,21 @@ export function remapCopiedConnections(connections: CanvasConnection[], idMap: M
             },
         ];
     });
+}
+
+export function findRetrySourceNode(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
+    const queue = connections.filter((connection) => connection.toNodeId === nodeId).map((connection) => connection.fromNodeId);
+    const visited = new Set<string>();
+    for (const id of queue) {
+        if (visited.has(id)) continue;
+        visited.add(id);
+        const node = nodes.find((item) => item.id === id);
+        if (node?.type === "config") return node;
+        // A director desk's inputs are backdrops, not generation ancestry.
+        if (node?.type === "director-desk") continue;
+        for (const connection of connections) {
+            if (connection.toNodeId === id) queue.push(connection.fromNodeId);
+        }
+    }
+    return null;
 }
