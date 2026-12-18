@@ -3,15 +3,16 @@ import test from "node:test";
 import { PerspectiveCamera, Vector3 } from "three";
 
 import { connectionsForCopy, findRetrySourceNode, remapCopiedConnections } from "./canvas-connections.ts";
-import { createDirectorObject, defaultDirectorScene, editDirectorObject, isDirectorScene, planDirectorOrbit } from "./canvas-director-scene.ts";
+import { createDirectorObject, defaultDirectorScene, directorMotionDuration, editDirectorObject, isDirectorScene, planDirectorOrbit, readDirectorDesk, recordDirectorKeyframe, sampleDirectorMotion } from "./canvas-director-scene.ts";
 import { fitCanvasFrameSize } from "./canvas-frame.ts";
-import { buildCanvasShotGenerationSummaries, getRecentCanvasGenerationRecords, updateCanvasVideoTask } from "./canvas-generation-records.ts";
+import { buildCanvasShotGenerationSummaries, getRecentCanvasGenerationRecords, summarizeCanvasGeneration, updateCanvasVideoTask } from "./canvas-generation-records.ts";
 import { assignCanvasVisualGroup, cloneCanvasNodes, collectCanvasVisualGroups, groupableCanvasSelection, withCanvasBatchChildren } from "./canvas-groups.ts";
 import { adjustPanoramaView, defaultPanoramaView, fitPanoramaTextureSize, isEquirectangularSize } from "./canvas-panorama.ts";
 import { createCanvasSaveQueue } from "./canvas-save-queue.ts";
 import { fitCanvasBounds, fitCanvasNodeBounds } from "./canvas-viewport.ts";
 import { resolveVideoFrameTime } from "./canvas-video-frame.ts";
 import { isComposingKeyboardEvent } from "../../../../lib/keyboard-event.ts";
+import { estimateListedVideoCost } from "../../../../lib/video-model-pricing.ts";
 import { createPreferenceFile, parsePreferenceFile } from "../../../../services/config-file.ts";
 import type { CanvasGenerationRecord, CanvasNodeData } from "../types";
 
@@ -30,6 +31,13 @@ test("取景缓冲区在小窗和高 DPI 下都生成 16:9，输出上限为 192
     assert.deepEqual(fitCanvasFrameSize(347, 1.25), { width: 432, height: 243 });
     assert.deepEqual(fitCanvasFrameSize(320, 3), { width: 640, height: 360 });
     assert.deepEqual(fitCanvasFrameSize(1500, 2), { width: 1920, height: 1080 });
+});
+
+test("录制使用编码器支持的偶数分辨率，不改变 16:9 或截图尺寸", () => {
+    assert.deepEqual(fitCanvasFrameSize(848, 1), { width: 848, height: 477 });
+    assert.deepEqual(fitCanvasFrameSize(848, 1, true), { width: 832, height: 468 });
+    assert.deepEqual(fitCanvasFrameSize(16, 1, true), { width: 32, height: 18 });
+    assert.deepEqual(fitCanvasFrameSize(1600, 2, true), { width: 1920, height: 1080 });
 });
 
 test("全景可向两侧越过接缝，仰俯与变焦不会越界", () => {
@@ -64,6 +72,40 @@ const frameNode = (id: string, x: number, patch?: Partial<CanvasNodeData>): Canv
     id, title: id, type: "image" as CanvasNodeData["type"], position: { x, y: 0 }, width: 100, height: 80, ...patch,
 });
 const indexNodes = (nodes: CanvasNodeData[]) => new Map(nodes.map((node) => [node.id, node]));
+
+test("角色和机位的持久化轨迹按各自时间插值，转向走最短弧且预演不覆盖编辑姿态", () => {
+    const [actor, camera] = defaultDirectorScene;
+    assert.ok(camera.kind === "camera");
+    const actorStart = recordDirectorKeyframe({ ...actor, yaw: 170 }, 0);
+    const cameraStart = recordDirectorKeyframe({ ...camera, pitch: -20, fov: 40 }, 0);
+    assert.ok("object" in actorStart && "object" in cameraStart && cameraStart.object.kind === "camera");
+    const actorEnd = recordDirectorKeyframe({ ...actorStart.object, x: 8, yaw: -170 }, 2);
+    const cameraEnd = recordDirectorKeyframe({ ...cameraStart.object, y: 10, pitch: -40, fov: 60 }, 4);
+    assert.ok("object" in actorEnd && "object" in cameraEnd);
+    const restored: unknown = JSON.parse(JSON.stringify([actorEnd.object, cameraEnd.object]));
+    assert.ok(isDirectorScene(restored));
+    assert.equal(directorMotionDuration(restored), 4);
+    const halfWalk = sampleDirectorMotion(restored[0], 1);
+    assert.equal(halfWalk.x, 4);
+    assert.equal(Math.abs(halfWalk.yaw), 180);
+    assert.equal(sampleDirectorMotion(restored[0], 3).x, 8);
+    assert.equal(restored[0].x, 8);
+    const halfCamera = sampleDirectorMotion(restored[1], 2);
+    assert.ok(halfCamera.kind === "camera");
+    assert.equal(halfCamera.pitch, -30);
+    assert.equal(halfCamera.fov, 50);
+    assert.ok("error" in recordDirectorKeyframe(actor, 1));
+    assert.ok("error" in recordDirectorKeyframe(actorEnd.object, 31));
+    assert.equal(isDirectorScene([{ ...actorEnd.object, keyframes: actorEnd.object.keyframes?.slice().reverse() }]), false);
+});
+
+test("Agent 只读取指定导演台的有效场景，空场景不回退到预设", () => {
+    const image = frameNode("image", 0);
+    const desk = frameNode("desk", 0, { type: "director-desk" as CanvasNodeData["type"] });
+    assert.throws(() => readDirectorDesk([image, desk], image.id), /导演台节点 ID/);
+    assert.equal(readDirectorDesk([image, desk], desk.id).scene, defaultDirectorScene);
+    assert.deepEqual(readDirectorDesk([{ ...desk, metadata: { directorScene: [] } }], desk.id).scene, []);
+});
 
 test("使用导演台截图生成后，重试不会沿背景连线继承无关的模型配置", () => {
     const backdropConfig = frameNode("backdrop-config", 0, { type: "config" as CanvasNodeData["type"] });
@@ -227,12 +269,36 @@ test("镜头按记录中的渠道和模型分组，平均耗时只纳入有效�
         total: 6,
         counts: { success: 3, error: 1, cancelled: 1, running: 1 },
         averageMs: 2000,
+        estimatedCostUsd: 0,
+        pricedSuccesses: 0,
         models: [
-            { model: "channel-a::image-model", total: 3, counts: { success: 2, error: 1, cancelled: 0, running: 0 }, averageMs: 2000 },
-            { model: "channel-b::image-model", total: 2, counts: { success: 0, error: 0, cancelled: 1, running: 1 }, averageMs: null },
-            { model: "", total: 1, counts: { success: 1, error: 0, cancelled: 0, running: 0 }, averageMs: null },
+            { model: "channel-a::image-model", total: 3, counts: { success: 2, error: 1, cancelled: 0, running: 0 }, averageMs: 2000, estimatedCostUsd: 0, pricedSuccesses: 0 },
+            { model: "channel-b::image-model", total: 2, counts: { success: 0, error: 0, cancelled: 1, running: 1 }, averageMs: null, estimatedCostUsd: 0, pricedSuccesses: 0 },
+            { model: "", total: 1, counts: { success: 1, error: 0, cancelled: 0, running: 0 }, averageMs: null, estimatedCostUsd: 0, pricedSuccesses: 0 },
         ],
     });
+});
+
+test("全画布和镜头只估算标价已知的成功任务，按秒或按次且不重复计入", () => {
+    const bySecond = estimateListedVideoCost("viduq3-pro", 3);
+    const byRequest = estimateListedVideoCost("muse-video", 60);
+    assert.equal(bySecond, 2.625);
+    assert.equal(byRequest, 1);
+    assert.equal(estimateListedVideoCost("viduq3-custom", 3), undefined);
+    assert.equal(estimateListedVideoCost("viduq4-preview", -1), undefined);
+    const priced = attempt("priced", { mode: "video", estimatedCostUsd: bySecond });
+    const shot = frameNode("shot", 0, { metadata: { shotId: "s", generationRecords: [
+        priced, attempt("old"), attempt("failed", { status: "error", estimatedCostUsd: 50 }),
+        attempt("pending", { status: "running", estimatedCostUsd: 10 }),
+    ] } });
+    const extra = frameNode("other", 100, { metadata: { generationRecords: [priced, attempt("unassigned", { mode: "video", estimatedCostUsd: byRequest })] } });
+    const summary = buildCanvasShotGenerationSummaries([shot, extra]).get("s");
+    assert.equal(summary?.estimatedCostUsd, 2.625);
+    assert.equal(summary?.pricedSuccesses, 1);
+    const overall = summarizeCanvasGeneration([shot, extra]);
+    assert.equal(overall.estimatedCostUsd, 3.625);
+    assert.equal(overall.pricedSuccesses, 2);
+    assert.equal(overall.counts.success, 3);
 });
 
 test("折叠批次子图的重试计入主图镜头，副本和旧重复记录不增加生成次数", () => {

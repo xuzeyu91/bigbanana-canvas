@@ -2,6 +2,7 @@ import { nanoid } from "nanoid";
 
 import { getNodeSpec } from "../constants";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type CanvasNodeMetadata, type ViewportTransform } from "../types";
+import { planDirectorOrbit, readDirectorDesk } from "./canvas-director-scene";
 
 export type CanvasAgentOp =
     | { type: "add_node"; id?: string; nodeType?: CanvasNodeType; title?: string; position?: { x: number; y: number }; x?: number; y?: number; width?: number; height?: number; metadata?: CanvasNodeMetadata }
@@ -11,6 +12,7 @@ export type CanvasAgentOp =
     | { type: "connect_nodes"; id?: string; fromNodeId: string; toNodeId: string }
     | { type: "set_viewport"; viewport: ViewportTransform }
     | { type: "select_nodes"; ids: string[] }
+    | { type: "director_add_orbit"; nodeId: string; targetId: string; distance: number; height: number; count: number }
     | { type: "run_generation"; nodeId: string; mode?: "text" | "image" | "video" | "audio"; prompt?: string };
 
 export type CanvasAgentSnapshot = {
@@ -78,6 +80,13 @@ export function applyCanvasAgentOps(snapshot: CanvasAgentSnapshot, ops?: CanvasA
         }
         if (op.type === "set_viewport" && op.viewport) viewport = op.viewport;
         if (op.type === "select_nodes") selectedNodeIds = (op.ids || []).filter((id) => nodes.some((node) => node.id === id));
+        if (op.type === "director_add_orbit") {
+            const { node, scene } = readDirectorDesk(nodes, op.nodeId);
+            const plan = planDirectorOrbit(scene, op.targetId, op.distance, op.height, op.count);
+            if ("error" in plan) throw new Error(plan.error);
+            const directorScene = [...scene, ...plan.cameras.map((camera) => ({ ...camera, id: nanoid() }))];
+            nodes = nodes.map((item) => item.id === node.id ? { ...item, metadata: { ...item.metadata, directorScene } } : item);
+        }
     });
 
     return { ...snapshot, nodes, connections, selectedNodeIds, viewport };
@@ -91,6 +100,7 @@ function opLabel(type: string) {
     if (type === "connect_nodes") return "连接";
     if (type === "set_viewport") return "调整视图";
     if (type === "select_nodes") return "选择节点";
+    if (type === "director_add_orbit") return "添加环绕机位";
     if (type === "run_generation") return "触发生成";
     return type;
 }

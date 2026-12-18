@@ -3,13 +3,15 @@ import { z } from "zod";
 const recordSchema = z.record(z.unknown());
 const positionSchema = z.object({ x: z.number(), y: z.number() });
 const viewportSchema = z.object({ x: z.number(), y: z.number(), k: z.number() });
-const nodeTypeSchema = z.enum(["image", "text", "config", "video", "audio"]);
+const nodeTypeSchema = z.enum(["image", "text", "config", "video", "audio", "director-desk"]);
 const generationModeSchema = z.enum(["text", "image", "video", "audio"]);
 
 export const toolNames = [
     "canvas_get_state",
     "canvas_get_selection",
     "canvas_export_snapshot",
+    "canvas_get_director_scene",
+    "canvas_add_director_orbit",
     "canvas_apply_ops",
     "canvas_create_node",
     "canvas_create_text_node",
@@ -81,6 +83,8 @@ export const toolInputSchemas = {
     canvas_get_state: z.object({}).passthrough(),
     canvas_get_selection: z.object({}).passthrough(),
     canvas_export_snapshot: z.object({}).passthrough(),
+    canvas_get_director_scene: z.object({ nodeId: z.string().min(1) }),
+    canvas_add_director_orbit: z.object({ nodeId: z.string().min(1), targetId: z.string().min(1), distance: z.number().finite().positive(), height: z.number().finite(), count: z.number().int().min(1).max(12) }),
     canvas_apply_ops: z.object({ ops: z.array(canvasOpSchema) }),
     canvas_create_node: z.object({ nodeType: nodeTypeSchema, title: z.string().optional(), x: z.number().optional(), y: z.number().optional(), width: z.number().optional(), height: z.number().optional(), metadata: recordSchema.optional() }),
     canvas_create_text_node: z.object({ text: z.string().optional(), x: z.number().optional(), y: z.number().optional(), title: z.string().optional(), width: z.number().optional(), height: z.number().optional() }),
@@ -107,8 +111,10 @@ export const toolDescriptions: Record<ToolName, string> = {
     canvas_get_state: "读取当前网页画布的节点、连线、选区和视口。",
     canvas_get_selection: "读取当前网页画布选中的节点。",
     canvas_export_snapshot: "导出当前画布快照，用于理解布局。",
+    canvas_get_director_scene: "读取指定 3D 导演台的角色、道具、机位、对象 ID 和轨迹。",
+    canvas_add_director_orbit: "先读取场景取得真实 targetId，再为导演台追加 1–12 个环绕机位。distance 是正数，height 是相对目标中心的有符号高度；不发起模型生成。",
     canvas_apply_ops: "批量操作当前网页画布。ops 支持 add_node、update_node、delete_node、delete_connections、connect_nodes、set_viewport、select_nodes、run_generation。",
-    canvas_create_node: "创建任意类型节点：text、image、config、video、audio。适合创建占位图、媒体占位、配置节点或自定义 metadata 节点。",
+    canvas_create_node: "创建节点：text、image、config、video、audio、director-desk。适合创建占位图、媒体占位、配置节点或 3D 导演台。",
     canvas_create_text_node: "在当前画布创建单个文本节点。",
     canvas_create_text_nodes: "批量创建文本节点，适合生成标题、段落、脚本、说明等内容块。",
     canvas_create_config_node: "创建生成配置节点，可指定 text/image/video/audio 模式和生成参数，可选择立即触发生成。",

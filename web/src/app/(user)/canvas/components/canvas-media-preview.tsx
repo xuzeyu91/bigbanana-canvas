@@ -17,12 +17,13 @@ type Props = {
     node: CanvasNodeData;
     source: string;
     onClose: () => void;
+    onMarkPanorama: (nodeId: string, enabled: boolean) => void;
     onCapture: (node: CanvasNodeData, frame: Blob, signal: AbortSignal) => Promise<void>;
 };
 
-export function CanvasMediaPreview({ node, source, onClose, onCapture }: Props) {
+export function CanvasMediaPreview({ node, source, onClose, onMarkPanorama, onCapture }: Props) {
     const [eligibleSource, setEligibleSource] = useState<string | null>(null);
-    const [panoramaSource, setPanoramaSource] = useState<string | null>(null);
+    const [panoramaSource, setPanoramaSource] = useState<string | null>(() => node.type === CanvasNodeType.Image && node.metadata?.panoramaScene ? source : null);
     const { message } = App.useApp();
     const isVideo = node.type === CanvasNodeType.Video;
     const isPanorama = node.type === CanvasNodeType.Image && panoramaSource === source;
@@ -37,8 +38,11 @@ export function CanvasMediaPreview({ node, source, onClose, onCapture }: Props) 
             width={isPanorama ? 980 : "auto"}
             styles={isPanorama ? undefined : { body: { padding: 0, display: "flex", justifyContent: "center", alignItems: "center", maxHeight: "80vh" } }}
             footer={
-                canOpenPanorama && !isPanorama ? (
-                    <Button icon={<Globe className="size-4" />} onClick={() => setPanoramaSource(source)}>全景查看</Button>
+                !isVideo && !isPanorama && (canOpenPanorama || node.metadata?.panoramaScene) ? (
+                    <>
+                        <Button onClick={() => onMarkPanorama(node.id, !node.metadata?.panoramaScene)}>{node.metadata?.panoramaScene ? "取消全景标记" : "标记为全景场景"}</Button>
+                        {canOpenPanorama ? <Button icon={<Globe className="size-4" />} onClick={() => setPanoramaSource(source)}>全景查看</Button> : null}
+                    </>
                 ) : null
             }
         >

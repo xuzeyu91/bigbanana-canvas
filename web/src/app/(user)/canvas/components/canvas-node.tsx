@@ -341,7 +341,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                                 setTitleEditing(true);
                             }}
                         >
-                            {data.title || "未命名节点"}
+                            {data.title || "未命名节点"}{data.type === CanvasNodeType.Image && data.metadata?.panoramaScene ? " · 360° 全景" : ""}
                         </button>
                     )}
                 </div>

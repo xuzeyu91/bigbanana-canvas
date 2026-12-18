@@ -1,12 +1,12 @@
 import {
-    BoxGeometry, Color, CylinderGeometry, DirectionalLight, EquirectangularReflectionMapping, GridHelper, Group, HemisphereLight, MathUtils,
-    Mesh, MeshStandardMaterial, PerspectiveCamera, PlaneGeometry, Scene, SphereGeometry, type Texture, WebGLRenderer,
+    BoxGeometry, BufferGeometry, Color, CylinderGeometry, DirectionalLight, EquirectangularReflectionMapping, GridHelper, Group, HemisphereLight, Line, LineBasicMaterial, MathUtils,
+    Mesh, MeshStandardMaterial, PerspectiveCamera, PlaneGeometry, Scene, SphereGeometry, type Texture, Vector3, WebGLRenderer,
 } from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { TransformControls } from "three/addons/controls/TransformControls.js";
 
 import type { CanvasTheme } from "@/lib/canvas-theme";
-import { directorFieldLimits, type DirectorObject, type DirectorObjectKind, type DirectorPosition, type DirectorScene } from "../utils/canvas-director-scene";
+import { directorFieldLimits, sampleDirectorMotion, type DirectorObject, type DirectorObjectKind, type DirectorOrbitCamera, type DirectorPosition, type DirectorScene } from "../utils/canvas-director-scene";
 import { encodeCanvasPng, fitCanvasFrameSize } from "../utils/canvas-frame";
 import { createPanoramaTexture, decodePanoramaImage } from "../utils/canvas-panorama-texture";
 
@@ -40,12 +40,15 @@ export function createDirectorViewport(host: HTMLElement, onMove: (id: string, p
     const grid = new GridHelper(64, 64, 0xffffff, 0xffffff);
     grid.material.transparent = true;
     grid.material.opacity = 0.32;
+    const path = new Line(new BufferGeometry(), new LineBasicMaterial({ depthTest: false }));
+    path.renderOrder = 1;
     const keyLight = new DirectionalLight(0xfff1db, 2);
     keyLight.position.set(4, 9, 5);
-    scene.add(world, markers, floor, grid, keyLight, new HemisphereLight(0xe4efff, 0x736154, 1.65));
+    scene.add(world, markers, floor, grid, path, keyLight, new HemisphereLight(0xe4efff, 0x736154, 1.65));
 
     const director = new PerspectiveCamera(45, 16 / 9, 0.05, 240);
     const shot = new PerspectiveCamera(46, 16 / 9, 0.05, 240);
+    const captureCamera = shot.clone();
     const transform = new TransformControls(director, canvas);
     const gizmo = transform.getHelper();
     const orbit = new OrbitControls(director, canvas);
@@ -63,7 +66,12 @@ export function createDirectorViewport(host: HTMLElement, onMove: (id: string, p
     scene.add(gizmo);
 
     const models = new Map<string, { kind: DirectorObjectKind; group: Group }>();
+    let objects: DirectorScene = [];
+    let cameraId: string | null = null;
     let usingShot = false;
+    let playing = false;
+    let recording = false;
+    let hasPath = false;
     let backdrop: Texture | undefined;
     let frame = 0;
 
@@ -96,19 +104,28 @@ export function createDirectorViewport(host: HTMLElement, onMove: (id: string, p
         return { kind, group };
     }
 
-    function setPose(group: Group | PerspectiveCamera, object: DirectorObject) {
+    function setPose(group: Group | PerspectiveCamera, object: DirectorObject | DirectorOrbitCamera) {
         group.position.set(object.x, object.y, object.z);
         group.rotation.set(MathUtils.degToRad(object.kind === "camera" ? object.pitch : 0), MathUtils.degToRad(object.yaw), 0, "YXZ");
     }
 
-    function render(capture = false) {
+    function setCamera(camera: PerspectiveCamera, pose: DirectorOrbitCamera) {
+        setPose(camera, pose);
+        if (camera.fov !== pose.fov) {
+            camera.fov = pose.fov;
+            camera.updateProjectionMatrix();
+        }
+    }
+
+    function render(capture = recording, view = usingShot ? shot : director) {
         const width = host.clientWidth;
         if (!width || context.isContextLost()) return false;
         const size = fitCanvasFrameSize(width, window.devicePixelRatio);
         if (canvas.width !== size.width || canvas.height !== size.height) renderer.setSize(size.width, size.height, false);
         grid.visible = markers.visible = !usingShot && !capture;
-        gizmo.visible = !usingShot && !capture && Boolean(transform.object);
-        renderer.render(scene, usingShot ? shot : director);
+        path.visible = grid.visible && hasPath;
+        gizmo.visible = grid.visible && !playing && Boolean(transform.object);
+        renderer.render(scene, view);
         return true;
     }
 
@@ -158,6 +175,119 @@ export function createDirectorViewport(host: HTMLElement, onMove: (id: string, p
         renderSoon();
     }
 
+    function applyMotion(time?: number) {
+        for (const object of objects) {
+            const model = models.get(object.id);
+            if (!model || (transform.dragging && transform.object === model.group)) continue;
+            const pose = time === undefined ? object : sampleDirectorMotion(object, time);
+            setPose(model.group, pose);
+            model.group.scale.setScalar(pose.kind === "camera" ? 1 : pose.scale);
+            if (pose.kind === "camera" && pose.id === cameraId) setCamera(shot, pose);
+        }
+    }
+
+    async function playMotion(seconds: number, stop: AbortSignal, captureFrame?: (time: number) => void) {
+        controller.signal.throwIfAborted();
+        if (playing || transform.dragging || document.hidden) throw new Error("请结束当前操作并保持导演台页面可见后重试。");
+        playing = true;
+        recording = Boolean(captureFrame);
+        transform.enabled = false;
+        let request = 0;
+        try {
+            await new Promise<void>((resolve, reject) => {
+                const { signal } = controller;
+                const start = performance.now();
+                function finish(error?: unknown) {
+                    cancelAnimationFrame(request);
+                    stop.removeEventListener("abort", onStop);
+                    signal.removeEventListener("abort", onAbort);
+                    document.removeEventListener("visibilitychange", onVisibility);
+                    if (error !== undefined) reject(error);
+                    else resolve();
+                }
+                const onStop = () => finish();
+                const onAbort = () => finish(signal.reason);
+                const onVisibility = () => { if (document.hidden) finish(new Error("页面已切换到后台，请保持导演台可见后重试。")); };
+                const tick = (now: number) => {
+                    try {
+                        const time = Math.min(seconds, Math.max(0, (now - start) / 1000));
+                        applyMotion(time);
+                        if (!render()) throw new Error("当前无法绘制取景画面。");
+                        captureFrame?.(time);
+                        if (time === seconds) finish();
+                        else request = requestAnimationFrame(tick);
+                    } catch (error) {
+                        finish(error);
+                    }
+                };
+                stop.addEventListener("abort", onStop, { once: true });
+                signal.addEventListener("abort", onAbort, { once: true });
+                document.addEventListener("visibilitychange", onVisibility);
+                if (stop.aborted) finish();
+                else tick(start);
+            });
+        } finally {
+            playing = recording = false;
+            if (!controller.signal.aborted) {
+                applyMotion();
+                transform.enabled = Boolean(transform.object);
+                renderSoon();
+            }
+        }
+    }
+
+    async function captureVideo(seconds: number, stop: AbortSignal) {
+        controller.signal.throwIfAborted();
+        if (typeof MediaRecorder === "undefined" || typeof canvas.captureStream !== "function") throw new Error("当前浏览器不支持录制 3D 画面，请改用截图。");
+        const player = document.createElement("video");
+        const mimeType = ["video/webm;codecs=vp8", "video/mp4;codecs=avc1"].find((type) => MediaRecorder.isTypeSupported(type) && player.canPlayType(type));
+        if (!mimeType) throw new Error("当前浏览器没有可用的视频编码器，请改用截图。");
+        if (playing || transform.dragging || !render(true)) throw new Error("当前无法录制 3D 画面，请完成移动后重试。");
+        // Copy each frame before WebGL clears its drawing buffer; keep the encoder size fixed.
+        const size = fitCanvasFrameSize(canvas.width, 1, true);
+        const output = document.createElement("canvas");
+        output.width = size.width;
+        output.height = size.height;
+        const capture = output.getContext("2d", { alpha: false });
+        if (!capture) throw new Error("无法创建视频录制画面，请改用截图。");
+        const stream = output.captureStream(30);
+        const cancel = new AbortController();
+        try {
+            const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 4_000_000 });
+            const chunks: Blob[] = [];
+            recorder.ondataavailable = ({ data }) => { if (data.size) chunks.push(data); };
+            const encoded = new Promise<Blob>((resolve, reject) => {
+                recorder.onstop = () => {
+                    if (chunks.length) resolve(new Blob(chunks, { type: recorder.mimeType.split(";")[0] }));
+                    else reject(new Error("没有录制到视频帧，请延长录制后重试。"));
+                };
+                recorder.onerror = () => reject(new Error("视频编码失败，请重试。"));
+            });
+            recorder.start();
+            const start = performance.now();
+            let durationMs = 0;
+            let lastFrame = -1;
+            const [blob] = await Promise.all([
+                encoded,
+                playMotion(seconds, AbortSignal.any([stop, cancel.signal]), (time) => {
+                    const frame = Math.floor(time * 30);
+                    if (frame === lastFrame) return;
+                    capture.drawImage(canvas, 0, 0, output.width, output.height);
+                    lastFrame = frame;
+                }).finally(() => {
+                    durationMs = Math.min(seconds * 1000, Math.round(performance.now() - start));
+                    if (recorder.state !== "inactive") recorder.stop();
+                }),
+            ]);
+            controller.signal.throwIfAborted();
+            return { blob, durationMs };
+        } finally {
+            cancel.abort();
+            stream.getTracks().forEach((track) => track.stop());
+            renderSoon();
+        }
+    }
+
     const observer = new ResizeObserver(renderSoon);
     observer.observe(host);
     canvas.addEventListener("webglcontextlost", onContextLost);
@@ -177,6 +307,8 @@ export function createDirectorViewport(host: HTMLElement, onMove: (id: string, p
         transform.dispose();
         orbit.dispose();
         grid.dispose();
+        path.geometry.dispose();
+        path.material.dispose();
         backdrop?.dispose();
         Object.values(geometry).forEach((item) => item.dispose());
         Object.values(materials).forEach((item) => item.dispose());
@@ -187,7 +319,9 @@ export function createDirectorViewport(host: HTMLElement, onMove: (id: string, p
 
     return {
         signal: controller.signal,
-        update(objects: DirectorScene, selectedId: string | undefined, cameraId: string | null, theme: CanvasTheme) {
+        update(nextObjects: DirectorScene, selectedId: string | undefined, nextCameraId: string | null, theme: CanvasTheme) {
+            objects = nextObjects;
+            cameraId = nextCameraId;
             const ids = new Set(objects.map(({ id }) => id));
             models.forEach(({ group }, id) => {
                 if (ids.has(id)) return;
@@ -201,24 +335,21 @@ export function createDirectorViewport(host: HTMLElement, onMove: (id: string, p
                     model = makeModel(object.kind, object.id);
                     models.set(object.id, model);
                 }
-                if (transform.dragging && transform.object === model.group) continue;
-                setPose(model.group, object);
-                model.group.scale.setScalar(object.kind === "camera" ? 1 : object.scale);
             }
-            const camera = objects.find((object) => object.kind === "camera" && object.id === cameraId);
-            usingShot = camera?.kind === "camera";
-            if (camera?.kind === "camera") {
-                setPose(shot, camera);
-                shot.fov = camera.fov;
-                shot.updateProjectionMatrix();
-            }
+            usingShot = objects.some((object) => object.kind === "camera" && object.id === cameraId);
+            if (!playing) applyMotion();
+            const keyframes = objects.find((object) => object.id === selectedId)?.keyframes;
+            hasPath = Boolean(keyframes && keyframes.length > 1);
+            path.geometry.dispose();
+            path.geometry = new BufferGeometry().setFromPoints(keyframes?.map(({ x, y, z }) => new Vector3(x, y + 0.04, z)) ?? []);
+            path.material.color.set(theme.node.accent);
             const target = !usingShot && selectedId ? models.get(selectedId)?.group : undefined;
             if (transform.object !== target) {
                 cancelMove();
                 if (target) transform.attach(target);
                 else transform.detach();
             }
-            transform.enabled = Boolean(target);
+            transform.enabled = !playing && Boolean(target);
             orbit.enabled = !usingShot && !transform.dragging;
             background.set(theme.canvas.background);
             materials.floor.color.set(theme.node.faint);
@@ -237,9 +368,12 @@ export function createDirectorViewport(host: HTMLElement, onMove: (id: string, p
             if (!controller.signal.aborted) setBackdrop();
         },
         reset: () => orbit.reset(),
-        capture() {
+        playMotion,
+        captureVideo,
+        capture(pose?: DirectorOrbitCamera) {
             controller.signal.throwIfAborted();
-            if (transform.dragging || !render(true)) throw new Error("当前无法截取 3D 画面，请完成移动后重试。");
+            if (pose) setCamera(captureCamera, pose);
+            if (playing || transform.dragging || !render(true, pose ? captureCamera : undefined)) throw new Error("当前无法截取 3D 画面，请完成移动后重试。");
             // Capture before the drawing buffer is cleared; the next frame restores the guides.
             const png = encodeCanvasPng(canvas, "无法编码 3D 截图，请重试。");
             renderSoon();

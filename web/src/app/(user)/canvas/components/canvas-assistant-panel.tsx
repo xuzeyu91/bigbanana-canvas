@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import copyToClipboard from "copy-to-clipboard";
 import { Bot, Copy, Cpu, History, PanelRightClose, Plus, Settings2, Trash2, X } from "lucide-react";
 import { App, Button, Modal, Segmented, Switch, Tooltip } from "antd";
@@ -24,6 +24,7 @@ import { NODE_DEFAULT_SIZE } from "../constants";
 import { CanvasNodeType, type CanvasAssistantMessage, type CanvasAssistantReference, type CanvasAssistantSession, type CanvasNodeData } from "../types";
 import { useCanvasAgentStore } from "../stores/use-canvas-agent-store";
 import { summarizeCanvasAgentOps, type CanvasAgentOp, type CanvasAgentSnapshot } from "../utils/canvas-agent-ops";
+import { readDirectorDesk } from "../utils/canvas-director-scene";
 
 export const CANVAS_AGENT_PANEL_MOTION_MS = 500;
 const PANEL_MOTION_SECONDS = CANVAS_AGENT_PANEL_MOTION_MS / 1000;
@@ -33,7 +34,7 @@ const ONLINE_AGENT_PROMPT =
 const JSON_RECORD_SCHEMA = { type: "object", additionalProperties: true };
 const POSITION_SCHEMA = { type: "object", properties: { x: { type: "number" }, y: { type: "number" } }, required: ["x", "y"], additionalProperties: false };
 const VIEWPORT_SCHEMA = { type: "object", properties: { x: { type: "number" }, y: { type: "number" }, k: { type: "number" } }, required: ["x", "y", "k"], additionalProperties: false };
-const NODE_TYPE_SCHEMA = { type: "string", enum: ["image", "text", "config", "video", "audio"] };
+const NODE_TYPE_SCHEMA = { type: "string", enum: ["image", "text", "config", "video", "audio", "director-desk"] };
 const GENERATION_MODE_SCHEMA = { type: "string", enum: ["text", "image", "video", "audio"] };
 const GENERATION_OPTION_PROPERTIES = {
     model: { type: "string" },
@@ -76,7 +77,7 @@ const CANVAS_OP_SCHEMA = {
     required: ["type"],
     additionalProperties: false,
 };
-const ONLINE_READ_TOOLS = new Set(["canvas_get_state", "canvas_get_selection", "canvas_export_snapshot"]);
+const ONLINE_READ_TOOLS = new Set(["canvas_get_state", "canvas_get_selection", "canvas_export_snapshot", "canvas_get_director_scene"]);
 
 function toolDefinition(name: string, description: string, properties: Record<string, unknown>, required: string[] = [], strict = false): ResponseFunctionTool {
     return { type: "function", function: { name, description, parameters: { type: "object", properties, required, additionalProperties: false }, strict } };
@@ -95,8 +96,10 @@ const ONLINE_AGENT_TOOLS: ResponseFunctionTool[] = [
     toolDefinition("canvas_get_state", "读取当前网页画布的节点、连线、选区和视口。", {}),
     toolDefinition("canvas_get_selection", "读取当前网页画布选中的节点。", {}),
     toolDefinition("canvas_export_snapshot", "导出当前画布快照，用于理解布局。", {}),
+    toolDefinition("canvas_get_director_scene", "读取指定 3D 导演台的角色、道具、机位、对象 ID 和轨迹。", { nodeId: { type: "string" } }, ["nodeId"]),
+    toolDefinition("canvas_add_director_orbit", "向已有导演台追加 1–12 个环绕机位，不发起模型生成。先读取场景获取真实 targetId；distance 是正数，height 是相对目标中心的有符号高度。", { nodeId: { type: "string" }, targetId: { type: "string" }, distance: { type: "number" }, height: { type: "number" }, count: { type: "integer" } }, ["nodeId", "targetId", "distance", "height", "count"]),
     toolDefinition("canvas_apply_ops", "批量操作当前网页画布。ops 支持 add_node、update_node、delete_node、delete_connections、connect_nodes、set_viewport、select_nodes、run_generation。", { ops: { type: "array", items: CANVAS_OP_SCHEMA } }, ["ops"], false),
-    toolDefinition("canvas_create_node", "创建任意类型节点：text、image、config、video、audio。适合创建占位图、媒体占位、配置节点或自定义 metadata 节点。", { nodeType: NODE_TYPE_SCHEMA, title: { type: "string" }, x: { type: "number" }, y: { type: "number" }, width: { type: "number" }, height: { type: "number" }, metadata: JSON_RECORD_SCHEMA }, ["nodeType"]),
+    toolDefinition("canvas_create_node", "创建节点：text、image、config、video、audio、director-desk。适合创建占位图、媒体占位、配置节点或 3D 导演台。", { nodeType: NODE_TYPE_SCHEMA, title: { type: "string" }, x: { type: "number" }, y: { type: "number" }, width: { type: "number" }, height: { type: "number" }, metadata: JSON_RECORD_SCHEMA }, ["nodeType"]),
     toolDefinition("canvas_create_text_node", "在当前画布创建单个文本节点。", { text: { type: "string" }, x: { type: "number" }, y: { type: "number" }, title: { type: "string" }, width: { type: "number" }, height: { type: "number" } }),
     toolDefinition("canvas_create_text_nodes", "批量创建文本节点，适合生成标题、段落、脚本、说明等内容块。", { items: { type: "array", minItems: 1, items: { type: "object", properties: { text: { type: "string" }, title: { type: "string" }, x: { type: "number" }, y: { type: "number" }, width: { type: "number" }, height: { type: "number" } }, required: ["text"], additionalProperties: false } }, x: { type: "number" }, y: { type: "number" }, gap: { type: "number" }, direction: { type: "string", enum: ["row", "column"] } }, ["items"]),
     toolDefinition("canvas_create_config_node", "创建生成配置节点，可指定 text/image/video/audio 模式和生成参数，可选择立即触发生成。", { prompt: { type: "string" }, mode: GENERATION_MODE_SCHEMA, title: { type: "string" }, x: { type: "number" }, y: { type: "number" }, width: { type: "number" }, height: { type: "number" }, autoRun: { type: "boolean" }, ...GENERATION_OPTION_PROPERTIES }),
@@ -151,7 +154,8 @@ type CanvasAssistantPanelProps = {
     sessions: CanvasAssistantSession[];
     activeSessionId: string | null;
     onSelectNodeIds: (ids: Set<string>) => void;
-    onSessionsChange: (sessions: CanvasAssistantSession[], activeSessionId: string | null) => void;
+    onSessionsChange: Dispatch<SetStateAction<CanvasAssistantSession[]>>;
+    onActiveSessionChange: (id: string | null) => void;
     onApplyOps: (ops?: CanvasAgentOp[]) => CanvasAgentSnapshot;
     canUndoOps: boolean;
     onUndoOps: () => CanvasAgentSnapshot | null;
@@ -162,7 +166,7 @@ type CanvasAssistantPanelProps = {
     onCollapse: () => void;
 };
 
-export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, sessions, activeSessionId, onSelectNodeIds, onSessionsChange, onApplyOps, canUndoOps, onUndoOps, onPasteImage, agentMode, onAgentModeChange, closing, onCollapse }: CanvasAssistantPanelProps) {
+export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, sessions, activeSessionId, onSelectNodeIds, onSessionsChange, onActiveSessionChange, onApplyOps, canUndoOps, onUndoOps, onPasteImage, agentMode, onAgentModeChange, closing, onCollapse }: CanvasAssistantPanelProps) {
     const { message } = App.useApp();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const user = useUserStore((state) => state.user);
@@ -180,28 +184,15 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
     const [onlineLogs, setOnlineLogs] = useState<OnlineAgentLog[]>([]);
     const [resizing, setResizing] = useState(false);
     const [removedReferenceIds, setRemovedReferenceIds] = useState<Set<string>>(new Set());
-    const [localSessions, setLocalSessions] = useState<CanvasAssistantSession[]>(() => (sessions.length ? sessions : [createSession()]));
-    const [localActiveSessionId, setLocalActiveSessionId] = useState<string | null>(activeSessionId);
     const snapshotRef = useRef(snapshot);
     const pendingToolContextRef = useRef(new Map<string, PendingOnlineToolContext>());
-
-    useEffect(() => {
-        if (!sessions.length) return;
-        setLocalSessions(sessions);
-        setLocalActiveSessionId(activeSessionId);
-    }, [activeSessionId, sessions]);
 
     useEffect(() => {
         snapshotRef.current = snapshot;
     }, [snapshot]);
 
-    useEffect(() => {
-        onSessionsChange(localSessions, localActiveSessionId);
-    }, [localActiveSessionId, localSessions, onSessionsChange]);
-
-    const safeSessions = localSessions.length ? localSessions : [createSession()];
-    const activeSession = useMemo(() => safeSessions.find((session) => session.id === localActiveSessionId) || safeSessions[0] || null, [localActiveSessionId, safeSessions]);
-    const historySessions = safeSessions.filter((session) => session.messages.length > 0);
+    const activeSession = sessions.find((session) => session.id === activeSessionId) ?? sessions[0] ?? null;
+    const historySessions = sessions.filter((session) => session.messages.length > 0);
     const messages = activeSession?.messages || [];
     const hasMessages = messages.length > 0;
     const activeModel = effectiveConfig.textModel || effectiveConfig.model;
@@ -216,7 +207,7 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
     }, [selectedNodeKey]);
 
     const updateSession = (sessionId: string, updater: (session: CanvasAssistantSession) => CanvasAssistantSession) => {
-        setLocalSessions((prev) => prev.map((session) => (session.id === sessionId ? updater(session) : session)));
+        onSessionsChange((prev) => prev.map((session) => (session.id === sessionId ? updater(session) : session)));
     };
 
     const appendMessage = (sessionId: string, message: CanvasAssistantMessage) => {
@@ -243,31 +234,31 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
 
     const startChatSession = () => {
         if (activeSession && activeSession.messages.length === 0) {
-            setLocalActiveSessionId(activeSession.id);
+            onActiveSessionChange(activeSession.id);
             return;
         }
         const session = createSession();
-        setLocalSessions((prev) => [session, ...prev]);
-        setLocalActiveSessionId(session.id);
+        onSessionsChange((prev) => [session, ...prev]);
+        onActiveSessionChange(session.id);
     };
 
     const removeSessions = (ids: string[]) => {
-        const next = safeSessions.filter((session) => !ids.includes(session.id));
+        const next = sessions.filter((session) => !ids.includes(session.id));
         if (!next.length) {
             const session = createSession();
-            setLocalSessions([session]);
-            setLocalActiveSessionId(session.id);
+            onSessionsChange([session]);
+            onActiveSessionChange(session.id);
         } else {
-            setLocalSessions(next);
-            setLocalActiveSessionId(localActiveSessionId && ids.includes(localActiveSessionId) ? next[0].id : localActiveSessionId);
+            onSessionsChange(next);
+            onActiveSessionChange(activeSessionId && ids.includes(activeSessionId) ? next[0].id : activeSessionId);
         }
         cleanupImages({ sessions: next });
     };
 
     const clearSessions = () => {
         const session = createSession();
-        setLocalSessions([session]);
-        setLocalActiveSessionId(session.id);
+        onSessionsChange([session]);
+        onActiveSessionChange(session.id);
         cleanupImages({ sessions: [session] });
     };
 
@@ -282,8 +273,8 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
 
         const session = activeSession || createSession();
         if (!activeSession) {
-            setLocalSessions([session]);
-            setLocalActiveSessionId(session.id);
+            onSessionsChange([session]);
+            onActiveSessionChange(session.id);
         }
 
         const refs = savedReferences || selectedReferences;
@@ -404,6 +395,10 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
         try {
             if (name === "canvas_get_state") return { ok: true, message: describeCanvasSnapshot(current), data: compactSnapshot(current) };
             if (name === "canvas_export_snapshot") return { ok: true, message: describeCanvasSnapshot(current), data: compactSnapshot(current) };
+            if (name === "canvas_get_director_scene") {
+                const { node, scene } = readDirectorDesk(current.nodes, args.nodeId);
+                return { ok: true, message: `已读取「${node.title}」的 ${scene.length} 个场景对象。`, data: { nodeId: node.id, objects: scene } };
+            }
             if (name === "canvas_get_selection") {
                 const ids = new Set(current.selectedNodeIds || []);
                 return { ok: true, message: `当前选中 ${ids.size} 个节点。`, data: { nodes: compactSnapshot({ ...current, nodes: current.nodes.filter((node) => ids.has(node.id)) }).nodes } };
@@ -447,12 +442,12 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
     };
 
     const approveOnlineTool = async (messageId: string) => {
-        const message = safeSessions.flatMap((session) => session.messages).find((item) => item.id === messageId);
+        const message = sessions.flatMap((session) => session.messages).find((item) => item.id === messageId);
         const detail = objectDetail(message?.detail);
         const pendingContext = pendingToolContextRef.current.get(messageId);
         const toolCalls = pendingContext?.toolCalls || toolCallsFromDetail(detail);
         const previousMessages = pendingContext?.messages || [];
-        const session = safeSessions.find((session) => session.messages.some((item) => item.id === messageId));
+        const session = sessions.find((session) => session.messages.some((item) => item.id === messageId));
         addOnlineLog("批准工具", { messageId, toolCalls });
         const assistantId = pendingContext?.assistantId || "";
         const executedSignatures = new Set<string>(pendingContext?.executedSignatures || []);
@@ -477,7 +472,7 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
     };
 
     const rejectOnlineTool = (messageId: string) => {
-        const session = safeSessions.find((session) => session.messages.some((item) => item.id === messageId));
+        const session = sessions.find((session) => session.messages.some((item) => item.id === messageId));
         addOnlineLog("拒绝工具", { messageId });
         pendingToolContextRef.current.delete(messageId);
         if (session) upsertMessage(session.id, { id: messageId, role: "tool", title: "已拒绝执行", text: "工具调用已取消", detail: { ...objectDetail(session.messages.find((item) => item.id === messageId)?.detail), status: "rejected" } });
@@ -563,7 +558,7 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
                             sessions={historySessions}
                             activeSession={activeSession}
                             onOpen={(id) => {
-                                setLocalActiveSessionId(id);
+                                onActiveSessionChange(id);
                                 setView("chat");
                             }}
                             onDelete={(id) => setDeleteChatIds([id])}
@@ -581,7 +576,7 @@ export function CanvasAssistantPanel({ nodes, selectedNodeIds, snapshot, session
                                 connections: snapshot.connections.length,
                                 sessionId: activeSession?.id || "",
                                 sessionTitle: activeSession?.title || "新对话",
-                                sessionCount: safeSessions.length,
+                                sessionCount: sessions.length,
                                 historyCount: historySessions.length,
                                 pendingApprovals: onlineToolStats.pendingApprovals,
                                 executedTools: onlineToolStats.executedTools,
@@ -1047,6 +1042,11 @@ function parseToolArguments(value: string) {
 
 function onlineToolToOps(name: string, input: Record<string, unknown>, snapshot: CanvasAgentSnapshot, config: AiConfig): CanvasAgentOp[] {
     if (name === "canvas_apply_ops") return requireOps(input.ops);
+    if (name === "canvas_add_director_orbit") {
+        const { distance, height, count } = input;
+        if (typeof distance !== "number" || typeof height !== "number" || typeof count !== "number") throw new Error("距离、高度与机位数量必须是数字。");
+        return [{ type: "director_add_orbit", nodeId: requireString(input.nodeId, "nodeId"), targetId: requireString(input.targetId, "targetId"), distance, height, count }];
+    }
     if (name === "canvas_create_node") {
         const nodeType = requireNodeType(input.nodeType);
         const x = numberOr(input.x, nextCanvasX(snapshot));
@@ -1251,6 +1251,7 @@ function classifyApplyOpsRisk(value: unknown): OnlineToolRisk {
 function summarizeToolPreview(name: string, args: Record<string, unknown>, duplicate: boolean) {
     const label = toolCallLabel(name);
     if (duplicate) return `${label}（重复动作，执行时会自动跳过）`;
+    if (name === "canvas_add_director_orbit" && typeof args.count === "number") return `追加 ${args.count} 个环绕机位`;
     if (name === "canvas_apply_ops") {
         const summary = summarizeApplyOps(args.ops);
         return summary ? `批量操作：${summary}` : "批量修改画布节点";
@@ -1350,6 +1351,8 @@ function truncateText(value: string, max = 40) {
 function toolCallLabel(name: string) {
     if (name === "canvas_apply_ops") return "画布操作";
     if (name === "canvas_get_state") return "读取画布";
+    if (name === "canvas_get_director_scene") return "读取导演台";
+    if (name === "canvas_add_director_orbit") return "添加环绕机位";
     if (name === "canvas_get_selection") return "读取选区";
     if (name === "canvas_export_snapshot") return "导出快照";
     if (name === "canvas_create_node") return "创建节点";

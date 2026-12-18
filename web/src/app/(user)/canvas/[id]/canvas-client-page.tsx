@@ -11,12 +11,14 @@ import { requestEdit, requestGeneration, requestImageQuestion } from "@/services
 import { requestAudioGeneration, storeGeneratedAudio } from "@/services/api/audio";
 import { requestVideoGeneration, resumeVideoGenerationTask, storeGeneratedVideo, type VideoGenerationTask } from "@/services/api/video";
 import { bootstrapNewApiSession } from "@/services/new-api-service";
-import { defaultConfig, modelRequestConfigError, resolveModelForCapability, type AiConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
+import { defaultConfig, modelOptionName, modelRequestConfigError, resolveModelForCapability, type AiConfig, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { deleteStoredImages, resolveImageUrl, uploadImage, type UploadedImage } from "@/services/image-storage";
 import { deleteStoredMedia, resolveMediaUrl, uploadMediaFile, type UploadedFile } from "@/services/file-storage";
 import { nanoid } from "nanoid";
 import { getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
 import { isComposingKeyboardEvent } from "@/lib/keyboard-event";
+import { normalizeVideoDuration } from "@/lib/video-model-capabilities";
+import { estimateListedVideoCost } from "@/lib/video-model-pricing";
 import { canvasThemes, type CanvasBackgroundMode } from "@/lib/canvas-theme";
 import { UserStatusActions } from "@/components/layout/user-status-actions";
 import { useAssetStore } from "@/stores/use-asset-store";
@@ -98,8 +100,6 @@ type ConnectionDropTarget = {
 };
 
 type CanvasHistoryEntry = Pick<CanvasClipboard, "nodes" | "connections"> & {
-    chatSessions: CanvasAssistantSession[];
-    activeChatId: string | null;
     backgroundMode: CanvasBackgroundMode;
     showImageInfo: boolean;
 };
@@ -414,17 +414,15 @@ function InfiniteCanvasPage() {
         (): CanvasHistoryEntry => ({
             nodes: nodesRef.current,
             connections: connectionsRef.current,
-            chatSessions,
-            activeChatId,
             backgroundMode,
             showImageInfo,
         }),
-        [activeChatId, backgroundMode, chatSessions, showImageInfo],
+        [backgroundMode, showImageInfo],
     );
 
     const commitCanvasHistory = useCallback((next: CanvasHistoryEntry) => {
         const previous = lastHistoryRef.current;
-        if (!previous || (previous.nodes === next.nodes && previous.connections === next.connections && previous.chatSessions === next.chatSessions && previous.activeChatId === next.activeChatId && previous.backgroundMode === next.backgroundMode && previous.showImageInfo === next.showImageInfo)) return;
+        if (!previous || (previous.nodes === next.nodes && previous.connections === next.connections && previous.backgroundMode === next.backgroundMode && previous.showImageInfo === next.showImageInfo)) return;
         historyRef.current.past = [...historyRef.current.past.slice(-49), previous];
         historyRef.current.future = [];
         lastHistoryRef.current = next;
@@ -518,8 +516,6 @@ function InfiniteCanvasPage() {
             lastHistoryRef.current = {
                 nodes: restoredNodes,
                 connections: project.connections,
-                chatSessions: restoredSessions,
-                activeChatId: project.activeChatId || null,
                 backgroundMode: project.backgroundMode,
                 showImageInfo: project.showImageInfo || false,
             };
@@ -977,6 +973,7 @@ function InfiniteCanvasPage() {
             const before = { projectId, title: currentProject?.title || "未命名画布", nodes: nodesRef.current, connections: connectionsRef.current, selectedNodeIds: Array.from(selectedNodeIdsRef.current), viewport: viewportRef.current };
             const generationOps = safeOps.filter((op): op is Extract<CanvasAgentOp, { type: "run_generation" }> => op.type === "run_generation" && Boolean(op.nodeId));
             const next = applyCanvasAgentOps(before, safeOps.filter((op) => op.type !== "run_generation"));
+            if (safeOps.some((op) => op.type === "director_add_orbit")) commitCanvasHistory(createHistoryEntry());
             nodesRef.current = next.nodes;
             connectionsRef.current = next.connections;
             selectedNodeIdsRef.current = new Set(next.selectedNodeIds);
@@ -999,7 +996,7 @@ function InfiniteCanvasPage() {
             }
             return { ...next, projectId, title: currentProject?.title || "未命名画布" };
         },
-        [currentProject?.title, projectId],
+        [commitCanvasHistory, createHistoryEntry, currentProject?.title, projectId],
     );
     const undoAgentOps = useCallback(() => {
         if (!agentUndoSnapshot) return null;
@@ -1289,8 +1286,6 @@ function InfiniteCanvasPage() {
         applyingHistoryRef.current = true;
         setNodes(entry.nodes);
         setConnections(entry.connections);
-        setChatSessions(entry.chatSessions);
-        setActiveChatId(entry.activeChatId);
         setBackgroundMode(entry.backgroundMode);
         setShowImageInfo(entry.showImageInfo);
         setSelectedNodeIds(new Set());
@@ -1884,6 +1879,11 @@ function InfiniteCanvasPage() {
         setNodes((prev) => prev.map((node) => (ids.has(node.id) ? { ...node, metadata: { ...node.metadata, ...patch } } : node)));
     }, []);
 
+    const markPanoramaScene = useCallback((nodeId: string, enabled: boolean) => {
+        commitCanvasHistory(createHistoryEntry());
+        updateProductionMetadata(new Set([nodeId]), { panoramaScene: enabled || undefined });
+    }, [commitCanvasHistory, createHistoryEntry, updateProductionMetadata]);
+
     const assignNodesToShot = useCallback((ids: Set<string>, title: string) => {
         if (!ids.size) return;
         const selected = nodesRef.current.filter((node) => ids.has(node.id));
@@ -1914,24 +1914,33 @@ function InfiniteCanvasPage() {
 
     const downloadNodeImage = useCallback((node: CanvasNodeData) => {
         if ((node.type !== CanvasNodeType.Image && node.type !== CanvasNodeType.Video && node.type !== CanvasNodeType.Audio) || !node.metadata?.content) return;
-        saveAs(node.metadata.content, `canvas-${node.type}-${node.id}.${node.type === CanvasNodeType.Video ? "mp4" : node.type === CanvasNodeType.Audio ? audioExtension(node.metadata.mimeType) : imageExtension(node.metadata.content)}`);
+        const extension = node.type === CanvasNodeType.Video ? (node.metadata.mimeType?.includes("webm") ? "webm" : "mp4") : node.type === CanvasNodeType.Audio ? audioExtension(node.metadata.mimeType) : imageExtension(node.metadata.content);
+        saveAs(node.metadata.content, `canvas-${node.type}-${node.id}.${extension}`);
+    }, []);
+
+    const appendCapturedNodes = useCallback((node: CanvasNodeData, captured: Pick<CanvasNodeData, "type" | "title" | "width" | "height" | "metadata">[]) => {
+        const width = Math.max(...captured.map((item) => item.width));
+        const height = Math.max(...captured.map((item) => item.height));
+        const columns = Math.min(captured.length, 4);
+        const gridWidth = columns * (width + 24) - 24;
+        const gridHeight = Math.ceil(captured.length / columns) * (height + 24) - 24;
+        const x = node.position.x + node.width + 96;
+        let y = node.position.y + node.height / 2 - height / 2;
+        while (nodesRef.current.some((item) => item.id !== node.id && item.position.x < x + gridWidth && item.position.x + item.width > x && item.position.y < y + gridHeight && item.position.y + item.height > y)) {
+            y += height + 24;
+        }
+        const children = captured.map((item, index) => ({ ...item, id: nanoid(), position: { x: x + (index % columns) * (width + 24), y: y + Math.floor(index / columns) * (height + 24) } }));
+        const edges = children.map(({ id }) => ({ id: nanoid(), fromNodeId: node.id, toNodeId: id }));
+        setNodes((prev) => [...prev, ...children]);
+        setConnections((prev) => [...prev, ...edges]);
+        setSelectedNodeIds(new Set(children.map(({ id }) => id)));
+        setSelectedConnectionId(null);
+        setDialogNodeId(children.length === 1 ? children[0].id : null);
     }, []);
 
     const appendCapturedImage = useCallback((node: CanvasNodeData, image: UploadedImage, title: string) => {
-        const size = fitNodeSize(image.width, image.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
-        const id = nanoid();
-        const x = node.position.x + node.width + 96;
-        let y = node.position.y + node.height / 2 - size.height / 2;
-        while (nodesRef.current.some((item) => item.id !== node.id && item.position.x < x + size.width && item.position.x + item.width > x && item.position.y < y + size.height && item.position.y + item.height > y)) {
-            y += size.height + 24;
-        }
-        const child: CanvasNodeData = { id, type: CanvasNodeType.Image, title, position: { x, y }, ...size, metadata: imageMetadata(image) };
-        setNodes((prev) => [...prev, child]);
-        setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: node.id, toNodeId: id }]);
-        setSelectedNodeIds(new Set([id]));
-        setSelectedConnectionId(null);
-        setDialogNodeId(id);
-    }, []);
+        appendCapturedNodes(node, [{ type: CanvasNodeType.Image, title, ...fitNodeSize(image.width, image.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT), metadata: imageMetadata(image) }]);
+    }, [appendCapturedNodes]);
 
     const captureVideoNodeFrame = useCallback(
         async (nodeId: string, position: VideoFramePosition) => {
@@ -1974,21 +1983,53 @@ function InfiniteCanvasPage() {
         [appendCapturedImage, commitCanvasHistory, createHistoryEntry, message],
     );
 
-    const captureDirectorNodeFrame = useCallback(
-        async (nodeId: string, frame: Blob, viewName: string, signal: AbortSignal) => {
+    const captureDirectorNodeFrames = useCallback(
+        async (nodeId: string, frames: { frame: Blob; name: string }[], signal: AbortSignal) => {
+            const images: UploadedImage[] = [];
+            try {
+                for (const { frame } of frames) {
+                    signal.throwIfAborted();
+                    images.push(await uploadImage(frame));
+                }
+                signal.throwIfAborted();
+                const node = nodesRef.current.find((item) => item.id === nodeId && item.type === CanvasNodeType.DirectorDesk);
+                if (!node) throw new Error("导演台节点已删除，无法保存截图。");
+                commitCanvasHistory(createHistoryEntry());
+                appendCapturedNodes(node, images.map((image, index) => ({
+                    type: CanvasNodeType.Image,
+                    title: `${node.title} · ${frames[index].name}截图`,
+                    ...fitNodeSize(image.width, image.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT),
+                    metadata: { ...imageMetadata(image), ...directorOutputShot(node) },
+                })));
+            } catch (error) {
+                await deleteStoredImages(images.map(({ storageKey }) => storageKey));
+                throw error;
+            }
+            message.success(`已保存 ${frames.length} 张取景截图到画布`);
+        },
+        [appendCapturedNodes, commitCanvasHistory, createHistoryEntry, message],
+    );
+
+    const saveDirectorRecording = useCallback(
+        async (nodeId: string, frame: Blob, durationMs: number, name: string, signal: AbortSignal) => {
             signal.throwIfAborted();
-            const image = await uploadImage(frame);
+            const video = await uploadMediaFile(frame, "video", { requireVideoFrame: true });
             const node = nodesRef.current.find((item) => item.id === nodeId && item.type === CanvasNodeType.DirectorDesk);
             if (signal.aborted || !node) {
-                await deleteStoredImages([image.storageKey]);
+                await deleteStoredMedia([video.storageKey]);
                 signal.throwIfAborted();
-                throw new Error("导演台节点已删除，无法保存截图。");
+                throw new Error("导演台节点已删除，无法保存录像。");
             }
             commitCanvasHistory(createHistoryEntry());
-            appendCapturedImage(node, image, `${node.title} · ${viewName}截图`);
-            message.success("已保存取景截图到画布");
+            appendCapturedNodes(node, [{
+                type: CanvasNodeType.Video,
+                title: `${node.title} · ${name}预演录像`,
+                ...fitNodeSize(video.width ?? 1280, video.height ?? 720, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT),
+                metadata: { ...videoMetadata(video), ...directorOutputShot(node), durationMs: video.durationMs ?? durationMs, directorRecording: true },
+            }]);
+            message.success("已保存预演录像到画布");
         },
-        [appendCapturedImage, commitCanvasHistory, createHistoryEntry, message],
+        [appendCapturedNodes, commitCanvasHistory, createHistoryEntry, message],
     );
 
     const exportSelectedNodes = useCallback(async () => {
@@ -2420,11 +2461,6 @@ function InfiniteCanvasPage() {
         [createImageFileNode, message, screenToCanvas, size.height, size.width],
     );
 
-    const handleAssistantSessionsChange = useCallback((sessions: CanvasAssistantSession[], activeId: string | null) => {
-        setChatSessions(sessions);
-        setActiveChatId(activeId);
-    }, []);
-
     const startTitleEditing = useCallback(() => {
         setTitleDraft(currentProject?.title || "未命名画布");
         setTitleEditing(true);
@@ -2552,7 +2588,7 @@ function InfiniteCanvasPage() {
             }
             let pendingChildIds: string[] = [];
             generationRecordId = nanoid();
-            const generationRecord = createGenerationRecord(generationRecordId, mode, generationConfig.model, effectivePrompt, productionPreflight);
+            const generationRecord = createGenerationRecord(generationRecordId, mode, generationConfig.model, effectivePrompt, productionPreflight, estimateGenerationCost(mode, generationConfig));
             setNodes((prev) => prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...appendGenerationRecord(node.metadata, generationRecord), ...(node.metadata?.shotId ? { shotStage: "generating" as const } : {}) } } : node)));
             if (markSourceStatus) setNodes((prev) => prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, prompt: statusPrompt, status: NODE_STATUS_LOADING, errorDetails: undefined } } : node)));
 
@@ -2999,7 +3035,7 @@ function InfiniteCanvasPage() {
             const retryRecordId = nanoid();
             let retryRecordStatus: "running" | "success" | "error" | "cancelled" = "running";
             let retryRecordError: string | undefined;
-            const retryRecord = createGenerationRecord(retryRecordId, retryMode, generationConfig.model, prompt, retryPreflight);
+            const retryRecord = createGenerationRecord(retryRecordId, retryMode, generationConfig.model, prompt, retryPreflight, estimateGenerationCost(retryMode, generationConfig));
 
             setRunningNodeId(node.id);
             setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, metadata: { ...appendGenerationRecord(item.metadata, retryRecord), ...(item.metadata?.shotId ? { shotStage: "generating" as const } : {}), status: NODE_STATUS_LOADING, errorDetails: undefined } } : item)));
@@ -3584,12 +3620,12 @@ function InfiniteCanvasPage() {
                 {angleNode?.metadata?.content ? <CanvasNodeAngleDialog dataUrl={angleNode.metadata.content} open={Boolean(angleNode)} onClose={() => setAngleNodeId(null)} onConfirm={(params) => void generateAngleNode(angleNode!, params)} /> : null}
 
                 {previewNode?.metadata?.content ? (
-                    <CanvasMediaPreview key={previewNode.id} node={previewNode} source={previewNode.metadata.content} onClose={() => setPreviewNodeId(null)} onCapture={capturePanoramaNodeFrame} />
+                    <CanvasMediaPreview key={previewNode.id} node={previewNode} source={previewNode.metadata.content} onClose={() => setPreviewNodeId(null)} onMarkPanorama={markPanoramaScene} onCapture={capturePanoramaNodeFrame} />
                 ) : null}
 
                 {directorDeskOpen ? (
                     <Modal title="3D 导演台" open centered width={1160} footer={null} mask={{ closable: false }} onCancel={() => setDirectorDeskNodeId(null)}>
-                        <CanvasDirectorDesk key={directorDeskNode.id} node={directorDeskNode} backgroundImages={directorBackgroundImages} onSceneChange={handleDirectorSceneChange} onBackgroundChange={handleDirectorBackgroundChange} onCapture={captureDirectorNodeFrame} />
+                        <CanvasDirectorDesk key={directorDeskNode.id} node={directorDeskNode} backgroundImages={directorBackgroundImages} onSceneChange={handleDirectorSceneChange} onBackgroundChange={handleDirectorBackgroundChange} onCapture={captureDirectorNodeFrames} onRecord={saveDirectorRecording} />
                     </Modal>
                 ) : null}
 
@@ -3620,7 +3656,8 @@ function InfiniteCanvasPage() {
                     sessions={chatSessions}
                     activeSessionId={activeChatId}
                     onSelectNodeIds={setSelectedNodeIds}
-                    onSessionsChange={handleAssistantSessionsChange}
+                    onSessionsChange={setChatSessions}
+                    onActiveSessionChange={setActiveChatId}
                     onApplyOps={applyAgentOps}
                     canUndoOps={Boolean(agentUndoSnapshot)}
                     onUndoOps={undoAgentOps}
@@ -3854,7 +3891,12 @@ function imageMetadata(image: UploadedImage): CanvasNodeMetadata {
 }
 
 function videoMetadata(video: UploadedFile): CanvasNodeMetadata {
-    return { content: video.url, storageKey: video.storageKey, status: "success", naturalWidth: video.width, naturalHeight: video.height, bytes: video.bytes, mimeType: video.mimeType || "video/mp4", durationMs: video.durationMs };
+    return { content: video.url, storageKey: video.storageKey, status: "success", naturalWidth: video.width, naturalHeight: video.height, bytes: video.bytes, mimeType: video.mimeType || "video/mp4", durationMs: video.durationMs, directorRecording: undefined };
+}
+
+function directorOutputShot(node: CanvasNodeData): Pick<CanvasNodeMetadata, "shotId" | "shotTitle" | "shotStage"> {
+    const metadata = node.metadata;
+    return metadata?.shotId ? { shotId: metadata.shotId, shotTitle: metadata.shotTitle, shotStage: "ready" } : {};
 }
 
 function audioMetadata(audio: UploadedFile): CanvasNodeMetadata {
@@ -4068,6 +4110,11 @@ function getInputSummary(inputs: NodeGenerationInput[]) {
         videoCount: inputs.filter((input) => input.type === "video").length,
         audioCount: inputs.filter((input) => input.type === "audio").length,
     };
+}
+
+function estimateGenerationCost(mode: CanvasNodeGenerationMode, config: AiConfig) {
+    if (mode !== "video") return undefined;
+    return estimateListedVideoCost(modelOptionName(config.model), normalizeVideoDuration(config.videoSeconds, config.model));
 }
 
 function buildGenerationConfig(config: AiConfig, node: CanvasNodeData | undefined, mode: CanvasNodeGenerationMode): AiConfig {

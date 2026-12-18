@@ -33,7 +33,7 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
                 {capabilities.description ? (
                     <div className="space-y-1 text-xs leading-relaxed" style={{ color: theme.node.muted }}>
                         <div>{capabilities.description}</div>
-                        <div>{capabilities.priceHint} · {capabilities.priceHint?.endsWith("/次") ? "按次计费" : "按秒计费"}</div>
+                        {capabilities.priceHint ? <div>{capabilities.priceHint} · {capabilities.priceHint.endsWith("/次") ? "按次计费" : "按秒计费"}</div> : null}
                     </div>
                 ) : null}
                 {isOmniVideoModel(model) ? (

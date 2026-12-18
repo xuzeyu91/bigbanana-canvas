@@ -8,14 +8,20 @@ export type UploadedFile = { url: string; storageKey: string; bytes: number; mim
 const store = localforage.createInstance({ name: "infinite-canvas", storeName: "media_files" });
 const objectUrls = new Map<string, string>();
 
-export async function uploadMediaFile(input: string | Blob, prefix = "file"): Promise<UploadedFile> {
+export async function uploadMediaFile(input: string | Blob, prefix = "file", options?: { requireVideoFrame?: boolean }): Promise<UploadedFile> {
     const blob = typeof input === "string" ? await (await fetch(input)).blob() : input;
     const storageKey = `${prefix}:${nanoid()}`;
-    await store.setItem(storageKey, blob);
     const url = URL.createObjectURL(blob);
-    objectUrls.set(storageKey, url);
-    const meta = blob.type.startsWith("video/") ? await readVideoMeta(url) : blob.type.startsWith("audio/") ? await readAudioMeta(url) : {};
-    return { url, storageKey, bytes: blob.size, mimeType: blob.type || "application/octet-stream", ...meta };
+    try {
+        const verified = options?.requireVideoFrame ? await readVideoMeta(url, true) : undefined;
+        await store.setItem(storageKey, blob);
+        const meta = verified ?? (blob.type.startsWith("video/") ? await readVideoMeta(url) : blob.type.startsWith("audio/") ? await readAudioMeta(url) : {});
+        objectUrls.set(storageKey, url);
+        return { url, storageKey, bytes: blob.size, mimeType: blob.type || "application/octet-stream", ...meta };
+    } catch (error) {
+        URL.revokeObjectURL(url);
+        throw error;
+    }
 }
 
 export async function resolveMediaUrl(storageKey?: string, fallback = "") {
@@ -67,12 +73,34 @@ export function collectMediaStorageKeys(value: unknown, keys = new Set<string>()
     return keys;
 }
 
-function readVideoMeta(url: string) {
-    return new Promise<{ width: number; height: number; durationMs?: number }>((resolve) => {
+function readVideoMeta(url: string, requireFrame = false) {
+    return new Promise<{ width: number; height: number; durationMs?: number }>((resolve, reject) => {
         const video = document.createElement("video");
-        const done = () => resolve({ width: video.videoWidth || 1280, height: video.videoHeight || 720, durationMs: Number.isFinite(video.duration) ? Math.round(video.duration * 1000) : undefined });
-        video.onloadedmetadata = done;
-        video.onerror = done;
+        const timer = requireFrame ? setTimeout(fail, 8000) : undefined;
+        function release() {
+            clearTimeout(timer);
+            video.onloadeddata = video.onloadedmetadata = video.onerror = null;
+            video.removeAttribute("src");
+            video.load();
+        }
+        function fail() {
+            release();
+            reject(new Error("录制文件无法播放，请重新录制或改用截图。"));
+        }
+        function done() {
+            if (requireFrame && (!video.videoWidth || !video.videoHeight)) return fail();
+            const metadata = { width: video.videoWidth || 1280, height: video.videoHeight || 720, durationMs: Number.isFinite(video.duration) ? Math.round(video.duration * 1000) : undefined };
+            release();
+            resolve(metadata);
+        }
+        if (requireFrame) {
+            video.preload = "auto";
+            video.onloadeddata = done;
+            video.onerror = fail;
+        } else {
+            video.onloadedmetadata = done;
+            video.onerror = done;
+        }
         video.src = url;
     });
 }

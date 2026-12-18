@@ -1,4 +1,5 @@
 import { modelOptionName } from "@/stores/use-config-store";
+import { getListedVideoPrice } from "./video-model-pricing";
 
 export const videoAspectRatioOptions = [
     { value: "16:9", label: "横屏", width: 1280, height: 720 },
@@ -73,7 +74,6 @@ const VIDU_Q4_CAPABILITIES: VideoModelCapabilities = {
     referenceImageLimit: 15,
     requiresReferenceImage: true,
     description: "Vidu 最强参考模型；至少需要 1 张图片，2-15 张图为场景/角色/道具多参考图。不支持纯文本生成或首尾帧模式。默认 720p，开启音频。",
-    priceHint: "0.875$/秒",
 };
 
 const VIDU_Q2_CAPABILITIES: VideoModelCapabilities = {
@@ -91,7 +91,6 @@ const MUSE_CAPABILITIES: VideoModelCapabilities = {
     referenceImageLimit: 1,
     requiresReferenceImage: true,
     description: "仅支持单张首帧生成；时长为 1-60 秒的期望值，实际时长与分辨率由模型决定。",
-    priceHint: "1$/次",
 };
 
 const OMNI_CAPABILITIES: VideoModelCapabilities = {
@@ -101,20 +100,24 @@ const OMNI_CAPABILITIES: VideoModelCapabilities = {
     supportedDurations: Array.from({ length: 13 }, (_, index) => index + 3),
     referenceImageLimit: 10,
     description: "支持首帧、首尾帧、多参考三种模式；首尾帧与多参考互斥。默认 720p。",
-    priceHint: "3$/次",
 };
 
 export function resolveVideoModelCapabilities(model: string): VideoModelCapabilities {
     const name = modelOptionName(model).trim().toLowerCase();
-    if (isMuseVideoModel(name)) return MUSE_CAPABILITIES;
-    if (isOmniVideoModel(name)) return OMNI_CAPABILITIES;
-    if (isViduQ4VideoModel(name)) return VIDU_Q4_CAPABILITIES;
-    if (name.includes("viduq3") || name.includes("vidu-q3")) return { ...VIDU_Q3_CAPABILITIES, priceHint: name.includes("turbo") ? "0.4$/秒" : "0.875$/秒" };
+    if (isMuseVideoModel(name)) return withVideoPrice(MUSE_CAPABILITIES, name);
+    if (isOmniVideoModel(name)) return withVideoPrice(OMNI_CAPABILITIES, name);
+    if (isViduQ4VideoModel(name)) return withVideoPrice(VIDU_Q4_CAPABILITIES, name);
+    if (name.includes("viduq3") || name.includes("vidu-q3")) return withVideoPrice(VIDU_Q3_CAPABILITIES, name);
     if (name.includes("viduq2") || name.includes("vidu-q2")) return VIDU_Q2_CAPABILITIES;
     if (name.includes("seedance-2-0") || name.includes("happyhorse")) return SEEDANCE_2_0_CAPABILITIES;
     if (name.includes("seedance-1-5")) return SEEDANCE_1_5_CAPABILITIES;
     if (name.includes("veo")) return VEO_CAPABILITIES;
     return SORA_CAPABILITIES;
+}
+
+function withVideoPrice(capabilities: VideoModelCapabilities, modelName: string): VideoModelCapabilities {
+    const price = getListedVideoPrice(modelName);
+    return price ? { ...capabilities, priceHint: `${price.usd}$/${price.unit === "request" ? "次" : "秒"}` } : capabilities;
 }
 
 export function isMuseVideoModel(model: string) {

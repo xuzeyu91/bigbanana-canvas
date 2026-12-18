@@ -4,8 +4,8 @@ import type { CanvasProductionPreflight } from "./canvas-production";
 export const CANVAS_GENERATION_RECORD_LIMIT = 20;
 export type GenerationRecordOutcome = Pick<CanvasGenerationRecord, "status" | "error">;
 
-export function createGenerationRecord(id: string, mode: CanvasGenerationMode, model: string, prompt: string, preflight: CanvasProductionPreflight): CanvasGenerationRecord {
-    return { id, mode, status: "running", model, prompt: prompt.trim().slice(0, 500), startedAt: new Date().toISOString(), warningCount: preflight.issues.filter((item) => item.severity === "warning").length };
+export function createGenerationRecord(id: string, mode: CanvasGenerationMode, model: string, prompt: string, preflight: CanvasProductionPreflight, estimatedCostUsd?: number): CanvasGenerationRecord {
+    return { id, mode, status: "running", model, prompt: prompt.trim().slice(0, 500), startedAt: new Date().toISOString(), warningCount: preflight.issues.filter((item) => item.severity === "warning").length, estimatedCostUsd };
 }
 
 export function appendGenerationRecord(metadata: CanvasNodeMetadata | undefined, record: CanvasGenerationRecord): CanvasNodeMetadata {
@@ -58,19 +58,29 @@ function summarizeAttempts(records: CanvasGenerationRecord[]) {
     const counts: Record<CanvasGenerationRecord["status"], number> = { success: 0, error: 0, cancelled: 0, running: 0 };
     let totalMs = 0;
     let measured = 0;
+    let estimatedCostUsd = 0;
+    let pricedSuccesses = 0;
     for (const record of records) {
         counts[record.status]++;
+        if (record.status === "success" && typeof record.estimatedCostUsd === "number" && Number.isFinite(record.estimatedCostUsd) && record.estimatedCostUsd > 0) {
+            estimatedCostUsd += record.estimatedCostUsd;
+            pricedSuccesses++;
+        }
         if ((record.status !== "success" && record.status !== "error") || !record.finishedAt) continue;
         const duration = Date.parse(record.finishedAt) - Date.parse(record.startedAt);
         if (!Number.isFinite(duration) || duration < 0) continue;
         totalMs += duration;
         measured++;
     }
-    return { total: records.length, counts, averageMs: measured ? totalMs / measured : null };
+    return { total: records.length, counts, averageMs: measured ? totalMs / measured : null, estimatedCostUsd, pricedSuccesses };
 }
 
 type GenerationSummary = ReturnType<typeof summarizeAttempts>;
 export type CanvasShotGenerationSummary = GenerationSummary & { models: Array<GenerationSummary & { model: string }> };
+
+export function summarizeCanvasGeneration(nodes: readonly CanvasNodeData[]) {
+    return summarizeAttempts(Array.from(collectGenerationAttempts(nodes), ({ record }) => record));
+}
 
 export function buildCanvasShotGenerationSummaries(nodes: readonly CanvasNodeData[]) {
     const shotIdsByNode = new Map(nodes.map(({ id, metadata }) => [id, metadata?.shotId]));

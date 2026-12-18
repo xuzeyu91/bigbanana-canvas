@@ -11,6 +11,7 @@ import { useThemeStore } from "@/stores/use-theme-store";
 import { useUserStore } from "@/stores/use-user-store";
 import { useCanvasAgentStore, type AgentAttachment, type AgentChatItem, type AgentEventLog, type AgentPanelTab, type AgentPendingToolCall, type AgentThreadSummary } from "../stores/use-canvas-agent-store";
 import { summarizeCanvasAgentOps, type CanvasAgentOp, type CanvasAgentSnapshot } from "../utils/canvas-agent-ops";
+import { readDirectorDesk } from "../utils/canvas-director-scene";
 import { AgentChatComposer, AgentChatMessage, AgentPanelTabs, AgentPendingToolCard, AgentWorkingMessage, type CanvasAgentChatAttachment } from "./canvas-agent-chat-ui";
 
 const PANEL_MOTION_SECONDS = 0.5;
@@ -251,10 +252,10 @@ export function CanvasLocalAgentPanel({ snapshot, canUndoOps, collapsed, embedde
 
     const runToolCall = async (endpoint: string, token: string, payload: AgentPendingToolCall) => {
         try {
-            const input: { ops?: CanvasAgentOp[] } = payload.input || {};
+            const input = payload.input || {};
             setAgentState({ activity: payload.name === "canvas_apply_ops" ? "执行画布操作" : "读取画布", waiting: true });
             addEventLog(toolName(payload.name), payload, payload);
-            const result = payload.name === "canvas_apply_ops" ? onApplyOpsRef.current(input.ops || []) : snapshotRef.current;
+            const result = payload.name === "canvas_get_director_scene" ? readLocalDirectorScene(snapshotRef.current, input.nodeId) : payload.name === "canvas_apply_ops" ? onApplyOpsRef.current(input.ops || []) : snapshotRef.current;
             await postToolResult(endpoint, token, clientIdRef.current, { requestId: payload.requestId, result });
             if (payload.name === "canvas_apply_ops") void postState(endpoint, token, clientIdRef.current, result as CanvasAgentSnapshot);
             setAgentState({ activity: "工具完成", waiting: true });
@@ -889,6 +890,7 @@ function isConnectionErrorMessage(item: AgentChatItem) {
 function toolName(name: string) {
     if (name === "canvas_apply_ops") return "画布操作";
     if (name === "canvas_get_state") return "读取画布";
+    if (name === "canvas_get_director_scene") return "读取导演台";
     if (name === "canvas_get_selection") return "读取选区";
     if (name === "canvas_export_snapshot") return "导出快照";
     if (name === "canvas_create_node") return "创建节点";
@@ -914,7 +916,12 @@ function toolName(name: string) {
 }
 
 function isReadTool(name: string) {
-    return name === "canvas_get_state" || name === "canvas_get_selection" || name === "canvas_export_snapshot";
+    return name === "canvas_get_state" || name === "canvas_get_selection" || name === "canvas_export_snapshot" || name === "canvas_get_director_scene";
+}
+
+function readLocalDirectorScene(snapshot: CanvasAgentSnapshot, nodeId?: string) {
+    const { node, scene } = readDirectorDesk(snapshot.nodes, nodeId);
+    return { nodeId: node.id, objects: scene };
 }
 
 function isMcpToolItem(item?: AgentEventItem) {

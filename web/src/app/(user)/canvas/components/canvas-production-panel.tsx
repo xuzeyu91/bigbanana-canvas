@@ -8,7 +8,7 @@ import { canvasThemes } from "@/lib/canvas-theme";
 import { decodeChannelModel, modelOptionLabel, useConfigStore } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasNodeType, type CanvasNodeData, type CanvasNodeMetadata, type CanvasProductionResourceRole } from "../types";
-import { buildCanvasShotGenerationSummaries, CANVAS_GENERATION_RECORD_LIMIT, getRecentCanvasGenerationRecords, type CanvasShotGenerationSummary } from "../utils/canvas-generation-records";
+import { buildCanvasShotGenerationSummaries, CANVAS_GENERATION_RECORD_LIMIT, getRecentCanvasGenerationRecords, summarizeCanvasGeneration, type CanvasShotGenerationSummary } from "../utils/canvas-generation-records";
 import { buildCanvasShotSummaries, productionResourceRoles, type CanvasProductionPreflight } from "../utils/canvas-production";
 
 type CanvasProductionPanelProps = {
@@ -31,6 +31,7 @@ export function CanvasProductionPanel({ open, nodes, selectedNodeIds, onClose, o
     const [preflight, setPreflight] = useState<CanvasProductionPreflight | null>(null);
     const shots = useMemo(() => open ? buildCanvasShotSummaries(nodes) : [], [nodes, open]);
     const shotGeneration = useMemo(() => open ? buildCanvasShotGenerationSummaries(nodes) : null, [nodes, open]);
+    const canvasGeneration = useMemo(() => open ? summarizeCanvasGeneration(nodes) : null, [nodes, open]);
     const selectedRole = selectedNodes.length && selectedNodes.every((node) => node.metadata?.resourceRole === selectedNodes[0]?.metadata?.resourceRole) ? selectedNodes[0]?.metadata?.resourceRole : undefined;
     const selectedShotId = selectedNodes.length && selectedNodes.every((node) => node.metadata?.shotId === selectedNodes[0]?.metadata?.shotId) ? selectedNodes[0]?.metadata?.shotId : undefined;
     const selectedShotTitle = selectedNodes.find((node) => node.metadata?.shotTitle)?.metadata?.shotTitle || "";
@@ -95,6 +96,7 @@ export function CanvasProductionPanel({ open, nodes, selectedNodeIds, onClose, o
 
                 <section className="rounded-xl border p-3" style={{ borderColor: theme.toolbar.border }}>
                     <PanelTitle title="镜头总览" detail={shots.length ? `${shots.length} 个镜头` : "尚未建立镜头"} />
+                    {canvasGeneration?.total ? <p className="mt-2 text-[11px] leading-relaxed opacity-70">全画布 {canvasGeneration.total} 次生成 · <CostEstimate summary={canvasGeneration} /></p> : null}
                     {shots.length ? (
                         <div className="mt-2 max-h-56 space-y-1 overflow-y-auto">
                             {shots.map((shot) => (
@@ -119,6 +121,11 @@ export function CanvasProductionPanel({ open, nodes, selectedNodeIds, onClose, o
 }
 
 const secondsFormatter = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 });
+const usdFormatter = new Intl.NumberFormat("zh-CN", { style: "currency", currency: "USD", maximumFractionDigits: 3 });
+
+function CostEstimate({ summary }: { summary: { estimatedCostUsd: number; pricedSuccesses: number; counts: { success: number } } }) {
+    return <span title="仅估算已成功且有标价的近期记录；未计价不代表免费。实扣以账号中心日志为准。">标价估算 {summary.pricedSuccesses ? usdFormatter.format(summary.estimatedCostUsd) : "—"}（{summary.pricedSuccesses}/{summary.counts.success} 条成功已计价）</span>;
+}
 
 function formatAverageDuration(ms: number | null) {
     if (ms === null) return "—";
@@ -148,6 +155,7 @@ function ShotGenerationDetails({ title, summary }: { title: string; summary?: Ca
                             </div>
                         ))}
                     </dl>
+                    <p className="mt-2 text-[11px] tabular-nums opacity-70"><CostEstimate summary={summary} /></p>
                     <ul aria-label="按模型汇总" className="mt-2">
                         {summary.models.map(({ model, total, counts, averageMs }) => (
                             <li key={model} className="border-b py-2 last:border-0" style={{ borderColor: theme.toolbar.border }}>

@@ -2,13 +2,13 @@
 
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { App, Button, Input, InputNumber, Popover, Select } from "antd";
-import { Box, Camera, Clapperboard, Globe, Orbit, RotateCcw, Trash2, UserRound } from "lucide-react";
+import { Box, Camera, Clapperboard, Globe, Orbit, Play, RotateCcw, Square, Trash2, UserRound, Video } from "lucide-react";
 import { nanoid } from "nanoid";
 
 import { canvasThemes } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
 import type { CanvasNodeData } from "../types";
-import { createDirectorObject, defaultDirectorScene, directorFieldLimits, directorObjectLabels, editDirectorObject, isDirectorScene, maxDirectorOrbitCameras, planDirectorOrbit, type DirectorObject, type DirectorObjectKind, type DirectorOrbitCamera, type DirectorScene } from "../utils/canvas-director-scene";
+import { applyDirectorKeyframe, createDirectorObject, defaultDirectorScene, directorFieldLimits, directorMotionDuration, directorObjectLabels, editDirectorObject, isDirectorScene, maxDirectorMotionSeconds, maxDirectorOrbitCameras, planDirectorOrbit, recordDirectorKeyframe, type DirectorObject, type DirectorObjectKind, type DirectorOrbitCamera, type DirectorScene } from "../utils/canvas-director-scene";
 import { createDirectorViewport } from "./canvas-director-viewport";
 
 type Props = {
@@ -16,14 +16,16 @@ type Props = {
     backgroundImages: CanvasNodeData[];
     onSceneChange: (nodeId: string, edit: (scene: DirectorScene) => DirectorScene, commitPrevious?: boolean) => void;
     onBackgroundChange: (nodeId: string, imageId?: string) => void;
-    onCapture: (nodeId: string, frame: Blob, viewName: string, signal: AbortSignal) => Promise<void>;
+    onCapture: (nodeId: string, frames: { frame: Blob; name: string }[], signal: AbortSignal) => Promise<void>;
+    onRecord: (nodeId: string, video: Blob, durationMs: number, name: string, signal: AbortSignal) => Promise<void>;
 };
 
 type BackdropLoad = { source: string; kind: "loading" | "ready" } | { source: string; kind: "error"; message: string };
+type DirectorJob = "preview" | "capture" | "record";
 const kindIcons = { actor: UserRound, prop: Box, camera: Camera };
 const positionFields = [["x", "X · 左右"], ["y", "Y · 高度"], ["z", "Z · 前后"], ["yaw", "转向 · °"]] as const;
 
-export default function CanvasDirectorDesk({ node, backgroundImages, onSceneChange, onBackgroundChange, onCapture }: Props) {
+export default function CanvasDirectorDesk({ node, backgroundImages, onSceneChange, onBackgroundChange, onCapture, onRecord }: Props) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const { message } = App.useApp();
     const storedScene = node.metadata?.directorScene;
@@ -31,14 +33,14 @@ export default function CanvasDirectorDesk({ node, backgroundImages, onSceneChan
     const [selectedId, setSelectedId] = useState<string | null>(null);
     const [cameraId, setCameraId] = useState<string | null>(null);
     const [ready, setReady] = useState(false);
-    const [saving, setSaving] = useState(false);
+    const [job, setJob] = useState<DirectorJob | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [orbitOpen, setOrbitOpen] = useState(false);
     const [backdropLoad, setBackdropLoad] = useState<BackdropLoad | null>(null);
     const hostRef = useRef<HTMLDivElement>(null);
     const viewportRef = useRef<ReturnType<typeof createDirectorViewport> | null>(null);
     const onSceneChangeRef = useRef(onSceneChange);
-    const savingRef = useRef(false);
+    const jobRef = useRef<AbortController | null>(null);
     const selected = objects?.find((object) => object.id === selectedId) ?? objects?.[0];
     const camera = objects?.find((object) => object.kind === "camera" && object.id === cameraId);
     const hasScene = objects !== null;
@@ -50,6 +52,7 @@ export default function CanvasDirectorDesk({ node, backgroundImages, onSceneChan
     const backdropError = backdropId && (!backdrop ? "全景背景已断开，请重新连线或选择无背景。" : !backdropSource ? "背景图片没有可用的原图。" : backdropState?.kind === "error" ? backdropState.message : null);
     const backdropLoading = ready && backdropSource && (!backdropState || backdropState.kind === "loading");
     const canCapture = ready && (!backdropId || backdropState?.kind === "ready");
+    const motionSeconds = objects ? directorMotionDuration(objects) : 0;
 
     useLayoutEffect(() => {
         onSceneChangeRef.current = onSceneChange;
@@ -61,7 +64,6 @@ export default function CanvasDirectorDesk({ node, backgroundImages, onSceneChan
         function showError(cause: unknown) {
             console.error("[canvas] 3D 导演台失败", cause);
             setReady(false);
-            setSaving(false);
             setError(cause instanceof Error ? cause.message : "无法打开 3D 导演台，请重试。");
         }
         try {
@@ -114,8 +116,8 @@ export default function CanvasDirectorDesk({ node, backgroundImages, onSceneChan
         setSelectedId(id);
     }
 
-    function editObject(edit: (object: DirectorObject) => DirectorObject) {
-        if (selected) onSceneChange(nodeId, (scene) => editDirectorObject(scene, selected.id, edit));
+    function editObject(edit: (object: DirectorObject) => DirectorObject, commitPrevious = false) {
+        if (selected) onSceneChange(nodeId, (scene) => editDirectorObject(scene, selected.id, edit), commitPrevious);
     }
 
     function removeSelected() {
@@ -133,23 +135,41 @@ export default function CanvasDirectorDesk({ node, backgroundImages, onSceneChan
         setOrbitOpen(false);
     }
 
-    async function saveFrame() {
+    async function runJob(kind: DirectorJob, run: (viewport: NonNullable<typeof viewportRef.current>, stop: AbortSignal) => Promise<void>) {
         const viewport = viewportRef.current;
-        if (!canCapture || !viewport || viewport.signal.aborted || savingRef.current) return;
-        savingRef.current = true;
-        setSaving(true);
+        if (!canCapture || !viewport || viewport.signal.aborted || jobRef.current) return;
+        const stop = new AbortController();
+        jobRef.current = stop;
+        setJob(kind);
         try {
-            const png = await viewport.capture();
-            viewport.signal.throwIfAborted();
-            await onCapture(nodeId, png, camera?.name ?? "导演视角", viewport.signal);
+            await run(viewport, stop.signal);
         } catch (cause) {
             if (viewport.signal.aborted && cause === viewport.signal.reason) return;
-            console.error("[canvas] 3D 截图保存失败", cause);
-            message.error(cause instanceof Error ? cause.message : "3D 截图保存失败，请重试。");
+            console.error("[canvas] 3D 取景操作失败", cause);
+            message.error(cause instanceof Error ? cause.message : "3D 取景操作失败，请重试。");
         } finally {
-            savingRef.current = false;
-            if (viewportRef.current === viewport) setSaving(false);
+            jobRef.current = null;
+            if (viewportRef.current === viewport) setJob(null);
         }
+    }
+
+    function saveFrames(poses?: DirectorOrbitCamera[]) {
+        setOrbitOpen(false);
+        void runJob("capture", async (viewport) => {
+            const frames = [];
+            if (poses) {
+                for (const pose of poses) frames.push({ frame: await viewport.capture(pose), name: pose.name });
+            } else frames.push({ frame: await viewport.capture(), name: camera?.name ?? "导演视角" });
+            viewport.signal.throwIfAborted();
+            await onCapture(nodeId, frames, viewport.signal);
+        });
+    }
+
+    function record() {
+        void runJob("record", async (viewport, stop) => {
+            const { blob, durationMs } = await viewport.captureVideo(motionSeconds || 5, stop);
+            await onRecord(nodeId, blob, durationMs, camera?.name ?? "导演视角", viewport.signal);
+        });
     }
 
     if (!objects) return <p role="alert" className="py-8 text-center">无法读取此节点的 3D 场景。原有数据未被修改。</p>;
@@ -169,14 +189,14 @@ export default function CanvasDirectorDesk({ node, backgroundImages, onSceneChan
                             placement="bottomRight"
                             open={orbitOpen}
                             onOpenChange={setOrbitOpen}
-                            content={orbitOpen ? <DirectorOrbitForm scene={objects} defaultTargetId={selected?.id} onAdd={addOrbit} onCancel={() => setOrbitOpen(false)} /> : null}
+                            content={orbitOpen ? <DirectorOrbitForm scene={objects} defaultTargetId={selected?.id} onAdd={addOrbit} onCapture={canCapture ? saveFrames : undefined} onCancel={() => setOrbitOpen(false)} /> : null}
                         >
-                            <Button size="small" aria-expanded={orbitOpen} icon={<Orbit className="size-3.5" />}>环绕机位</Button>
+                            <Button size="small" disabled={Boolean(job)} aria-expanded={orbitOpen} icon={<Orbit className="size-3.5" />}>环绕机位</Button>
                         </Popover>
                         {camera ? (
-                            <Button size="small" onClick={() => setCameraId(null)}>返回导演视角</Button>
+                            <Button size="small" disabled={Boolean(job)} onClick={() => setCameraId(null)}>返回导演视角</Button>
                         ) : (
-                            <Button size="small" type="text" disabled={!ready} icon={<RotateCcw className="size-3.5" />} onClick={() => viewportRef.current?.reset()}>重置视角</Button>
+                            <Button size="small" type="text" disabled={!ready || Boolean(job)} icon={<RotateCcw className="size-3.5" />} onClick={() => viewportRef.current?.reset()}>重置视角</Button>
                         )}
                     </div>
                 </div>
@@ -192,7 +212,15 @@ export default function CanvasDirectorDesk({ node, backgroundImages, onSceneChan
                     <p className="text-xs leading-5" style={{ color: theme.node.muted }}>
                         {camera ? "按机位参数取景，截图不包含辅助标记。" : "拖动空白处环绕，滚轮缩放；拖动坐标轴移动选中对象。"}
                     </p>
-                    <Button type="primary" disabled={!canCapture} loading={saving} icon={<Camera className="size-4" />} onClick={() => void saveFrame()}>截图到画布</Button>
+                    <div className="flex flex-wrap gap-1.5">
+                        {job === "preview" ? <Button icon={<Square className="size-3.5" />} onClick={() => jobRef.current?.abort()}>停止预演</Button> : (
+                            <Button disabled={!canCapture || !motionSeconds || Boolean(job)} icon={<Play className="size-3.5" />} onClick={() => void runJob("preview", (viewport, stop) => viewport.playMotion(motionSeconds, stop))}>预演轨迹</Button>
+                        )}
+                        {job === "record" ? <Button danger icon={<Square className="size-3.5" />} onClick={() => jobRef.current?.abort()}>结束并保存录像</Button> : (
+                            <Button disabled={!canCapture || Boolean(job)} icon={<Video className="size-3.5" />} onClick={record}>录制 {motionSeconds || 5} 秒</Button>
+                        )}
+                        <Button type="primary" disabled={!canCapture || Boolean(job)} loading={job === "capture"} icon={<Camera className="size-4" />} onClick={() => saveFrames()}>截图到画布</Button>
+                    </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 border-t pt-3" style={{ borderColor: theme.node.stroke }}>
                     <span className="inline-flex items-center gap-1.5 text-xs font-medium"><Globe className="size-3.5" />全景背景</span>
@@ -201,7 +229,7 @@ export default function CanvasDirectorDesk({ node, backgroundImages, onSceneChan
                         aria-label="全景背景"
                         className="w-48 max-w-full"
                         value={backdropId}
-                        disabled={!backgroundImages.length && !backdropId}
+                        disabled={Boolean(job) || (!backgroundImages.length && !backdropId)}
                         options={[
                             { value: "", label: "无背景" },
                             ...backgroundImages.map((image) => ({ value: image.id, label: image.title })),
@@ -218,6 +246,7 @@ export default function CanvasDirectorDesk({ node, backgroundImages, onSceneChan
             </section>
 
             <aside aria-label="场景对象" className="min-w-0 space-y-3 border-t pt-3 md:border-t-0 md:border-l md:pt-0 md:pl-4" style={{ borderColor: theme.node.stroke }}>
+              <fieldset disabled={Boolean(job)} className="min-w-0 space-y-3">
                 <div className="flex items-center justify-between gap-2">
                     <h3 className="m-0 text-sm font-medium">场景对象</h3>
                     <span className="text-xs tabular-nums" style={{ color: theme.node.muted }}>{objects.length} 个</span>
@@ -272,15 +301,17 @@ export default function CanvasDirectorDesk({ node, backgroundImages, onSceneChan
                             )}
                         </div>
                         {selected.kind === "camera" ? <Button block size="small" disabled={camera?.id === selected.id} icon={<Camera className="size-3.5" />} onClick={() => setCameraId(selected.id)}>从此机位查看</Button> : null}
+                        {selected.kind !== "prop" ? <DirectorMotionEditor key={selected.id} object={selected} onEdit={editObject} /> : null}
                     </div>
                 ) : null}
                 <p className="text-xs" style={{ color: theme.node.muted }}>场景随画布保存在本机</p>
+              </fieldset>
             </aside>
         </div>
     );
 }
 
-function DirectorOrbitForm({ scene, defaultTargetId, onAdd, onCancel }: { scene: DirectorScene; defaultTargetId?: string; onAdd: (cameras: DirectorOrbitCamera[]) => void; onCancel: () => void }) {
+function DirectorOrbitForm({ scene, defaultTargetId, onAdd, onCapture, onCancel }: { scene: DirectorScene; defaultTargetId?: string; onAdd: (cameras: DirectorOrbitCamera[]) => void; onCapture?: (cameras: DirectorOrbitCamera[]) => void; onCancel: () => void }) {
     const targets = scene.filter((object) => object.kind !== "camera");
     const [targetId, setTargetId] = useState(() => targets.some((item) => item.id === defaultTargetId) ? defaultTargetId : targets[0]?.id);
     const [distance, setDistance] = useState<number | null>(6);
@@ -310,12 +341,50 @@ function DirectorOrbitForm({ scene, defaultTargetId, onAdd, onCancel }: { scene:
                 <span className="block text-xs opacity-70">机位数量（1–{maxDirectorOrbitCameras}）</span>
                 <InputNumber<number> size="small" className="!w-full" value={count} onChange={setCount} />
             </label>
-            {"error" in plan ? <p role="alert" className="text-xs text-destructive">{plan.error}</p> : <p className="text-xs opacity-70">将新增 {plan.cameras.length} 个等间距机位，均对准目标，保留原有机位。</p>}
+            <div className="flex gap-1">
+                <Button size="small" onClick={() => setCount(4)}>四方位</Button>
+                <Button size="small" onClick={() => setCount(12)}>十二方位</Button>
+            </div>
+            {"error" in plan ? <p role="alert" className="text-xs text-destructive">{plan.error}</p> : <p className="text-xs opacity-70">{plan.cameras.length} 个等距方位。可添加机位，或仅将当前布景按这些方位截图。</p>}
             <div className="flex justify-end gap-2">
                 <Button size="small" onClick={onCancel}>取消</Button>
+                <Button size="small" disabled={!onCapture || "error" in plan} onClick={() => { if ("cameras" in plan) onCapture?.(plan.cameras); }}>批量截图</Button>
                 <Button size="small" type="primary" htmlType="submit" disabled={"error" in plan}>添加机位</Button>
             </div>
         </form>
+    );
+}
+
+function DirectorMotionEditor({ object, onEdit }: { object: DirectorObject; onEdit: (edit: (object: DirectorObject) => DirectorObject, commitPrevious?: boolean) => void }) {
+    const { message } = App.useApp();
+    const frames = object.keyframes ?? [];
+    const [time, setTime] = useState<number | null>(() => frames.length ? Math.min(frames[frames.length - 1].time + 2, maxDirectorMotionSeconds) : 0);
+    return (
+        <details className="space-y-2 rounded-md border border-current/15 p-2" open={frames.length > 0 || undefined}>
+            <summary className="cursor-pointer text-xs font-medium">运动轨迹{frames.length ? ` · ${frames.length} 帧` : ""}</summary>
+            <p className="text-[11px] leading-relaxed opacity-60">先记录 0 秒姿态；移动角色或调整机位后，填写下一时刻并记录。点击时间可恢复该姿态。</p>
+            <div className="flex flex-wrap gap-1">
+                {frames.map((frame) => (
+                    <span key={frame.time} className="inline-flex items-center">
+                        <Button size="small" type="text" onClick={() => { onEdit((current) => applyDirectorKeyframe(current, frame)); setTime(frame.time); }}>{frame.time} 秒</Button>
+                        {frame.time ? <Button size="small" type="text" aria-label={`删除 ${frame.time} 秒关键帧`} icon={<Trash2 className="size-3" />} onClick={() => onEdit((current) => ({ ...current, keyframes: current.keyframes?.filter((item) => item.time !== frame.time) }), true)} /> : null}
+                    </span>
+                ))}
+            </div>
+            <label className="block text-xs">
+                <span className="block opacity-70">关键帧时间 · 秒</span>
+                <InputNumber<number> className="!w-full" size="small" min={0} max={maxDirectorMotionSeconds} step={0.5} precision={2} value={time} onChange={setTime} />
+            </label>
+            <div className="flex flex-wrap gap-1">
+                <Button size="small" onClick={() => {
+                    const result = recordDirectorKeyframe(object, time);
+                    if ("error" in result) { message.warning(result.error); return; }
+                    onEdit(() => result.object, true);
+                    if (time !== null) setTime(Math.min(time + 2, maxDirectorMotionSeconds));
+                }}>记录姿态</Button>
+                {frames.length ? <Button size="small" type="text" onClick={() => { onEdit((current) => ({ ...current, keyframes: undefined }), true); setTime(0); }}>清除轨迹</Button> : null}
+            </div>
+        </details>
     );
 }
 

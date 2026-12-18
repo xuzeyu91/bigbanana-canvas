@@ -36,6 +36,7 @@ export type CanvasGenerationRecord = {
     finishedAt?: string;
     error?: string;
     warningCount?: number;
+    estimatedCostUsd?: number;
 };
 
 export type CanvasNodeMetadata = {
@@ -46,8 +47,10 @@ export type CanvasNodeMetadata = {
     errorDetails?: string;
     fontSize?: number;
     markdownPreview?: boolean;
+    panoramaScene?: boolean;
     directorScene?: DirectorScene;
     directorBackgroundId?: string;
+    directorRecording?: boolean;
     generationMode?: CanvasGenerationMode;
     generationType?: CanvasImageGenerationType;
     model?: string;

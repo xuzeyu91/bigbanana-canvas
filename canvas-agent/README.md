@@ -69,6 +69,8 @@ default_tools_approval_mode = "approve"
 - `canvas_apply_ops`
 - `canvas_create_text_node`
 - `canvas_create_image_prompt_flow`
+- `canvas_get_director_scene`：传入已有导演台的 `nodeId`，读取角色、道具、机位和轨迹。
+- `canvas_add_director_orbit`：用上一步得到的 `targetId`，传入 `nodeId`、正数 `distance`、相对目标中心的 `height` 和 1–12 的整数 `count`。只追加机位，不发起模型生成；沿用画布写操作确认。
 
 `canvas_apply_ops` 示例：
 

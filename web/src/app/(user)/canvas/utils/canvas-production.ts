@@ -83,6 +83,6 @@ export function preflightCanvasGeneration({ node, nodes, mode, prompt, model, vi
 
 function resolveShotStage(nodes: CanvasNodeData[]): CanvasShotStage {
     if (nodes.some((node) => node.metadata?.status === "loading" || node.metadata?.shotStage === "generating")) return "generating";
-    if (nodes.some((node) => node.type === CanvasNodeType.Video && node.metadata?.content)) return "completed";
+    if (nodes.some((node) => node.type === CanvasNodeType.Video && node.metadata?.content && !node.metadata.directorRecording)) return "completed";
     return nodes.find((node) => node.metadata?.shotStage)?.metadata?.shotStage || "draft";
 }
