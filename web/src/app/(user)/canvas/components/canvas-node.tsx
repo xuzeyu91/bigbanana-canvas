@@ -2,7 +2,8 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { ChevronRight, Image as ImageIcon, Music2, RefreshCw, Star, Video } from "lucide-react";
+import dynamic from "next/dynamic";
+import { BookOpenText, ChevronRight, Image as ImageIcon, Music2, RefreshCw, Star, Video } from "lucide-react";
 
 import { canvasThemes } from "@/lib/canvas-theme";
 import { isComposingKeyboardEvent } from "@/lib/keyboard-event";
@@ -13,6 +14,10 @@ import { CanvasResourceMentionTextarea } from "./canvas-resource-mention-textare
 import { CanvasNodeType, type CanvasNodeData, type Position } from "../types";
 import { productionRoleLabel } from "../utils/canvas-production";
 import type { CanvasResourceReference } from "../utils/canvas-resource-references";
+
+const CanvasMarkdownPreview = dynamic(() => import("./canvas-markdown-preview"), {
+    loading: () => <span role="status">正在加载 Markdown 预览…</span>,
+});
 
 type ResizeCorner = "top-left" | "top-right" | "bottom-left" | "bottom-right";
 
@@ -45,6 +50,7 @@ type CanvasNodeProps = {
     onResize: (nodeId: string, width: number, height: number, position?: Position) => void;
     onResizeStateChange?: (nodeId: string, resizing: boolean) => void;
     onContentChange: (nodeId: string, content: string) => void;
+    onToggleMarkdownPreview: (nodeId: string) => void;
     onTitleChange: (nodeId: string, title: string) => void;
     onToggleBatch?: (nodeId: string) => void;
     onSetBatchPrimary?: (node: CanvasNodeData) => void;
@@ -73,6 +79,7 @@ type NodeContentRendererProps = {
     batchRecovering: boolean;
     renderNodeContent?: (node: CanvasNodeData) => ReactNode;
     onContentChange: (nodeId: string, content: string) => void;
+    onToggleMarkdownPreview: (nodeId: string) => void;
     onStopEditing: () => void;
     mentionReferences: CanvasResourceReference[];
     onRetry?: (node: CanvasNodeData) => void;
@@ -110,6 +117,7 @@ export const CanvasNode = React.memo(function CanvasNode({
     onResize,
     onResizeStateChange,
     onContentChange,
+    onToggleMarkdownPreview,
     onTitleChange,
     onToggleBatch,
     onSetBatchPrimary,
@@ -386,6 +394,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                         renderNodeContent={renderNodeContent}
                         mentionReferences={mentionReferences}
                         onContentChange={onContentChange}
+                        onToggleMarkdownPreview={onToggleMarkdownPreview}
                         onStopEditing={() => setIsEditingContent(false)}
                         onRetry={onRetry}
                         onGenerateImage={onGenerateImage}
@@ -479,12 +488,34 @@ function UnknownNodeContent({ theme }: Pick<NodeContentRendererProps, "theme">) 
     );
 }
 
-function TextContent({ node, theme, isEditingContent, textareaRef, mentionReferences, onContentChange, onStopEditing, onGenerateImage }: NodeContentRendererProps) {
+function TextContent({ node, theme, isEditingContent, textareaRef, mentionReferences, onContentChange, onToggleMarkdownPreview, onStopEditing, onGenerateImage }: NodeContentRendererProps) {
+    const content = node.metadata?.content || "";
     const fontSize = node.metadata?.fontSize || 14;
+    const markdownPreview = node.metadata?.markdownPreview === true;
     const textStyle = { fontSize: `${fontSize}px`, lineHeight: `${Math.round(fontSize * 1.65)}px`, color: theme.node.text, boxSizing: "border-box" } as React.CSSProperties;
 
     return (
         <div className="flex h-full w-full flex-col overflow-hidden pt-8">
+            {!isEditingContent ? (
+                <button
+                    type="button"
+                    className="absolute top-1.5 left-3 z-20 inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-colors hover:bg-current/10"
+                    style={{ color: markdownPreview ? theme.toolbar.activeText : theme.node.muted, backgroundColor: markdownPreview ? theme.toolbar.activeBg : undefined }}
+                    title={markdownPreview ? "切回原文" : "Markdown 预览"}
+                    aria-label="Markdown 预览"
+                    aria-pressed={markdownPreview}
+                    onClick={(event) => {
+                        event.stopPropagation();
+                        onToggleMarkdownPreview(node.id);
+                    }}
+                    onDoubleClick={(event) => event.stopPropagation()}
+                    onMouseDown={(event) => event.stopPropagation()}
+                    onPointerDown={(event) => event.stopPropagation()}
+                >
+                    <BookOpenText className="size-3.5" />
+                    Markdown
+                </button>
+            ) : null}
             <button
                 type="button"
                 className="absolute right-3 top-3 z-20 inline-flex h-8 items-center gap-1 rounded-full border px-2.5 text-xs font-medium opacity-85 backdrop-blur-md transition hover:scale-[1.02] hover:opacity-100"
@@ -506,7 +537,7 @@ function TextContent({ node, theme, isEditingContent, textareaRef, mentionRefere
                     ref={textareaRef}
                     className="thin-scrollbar block h-full w-full resize-none overflow-y-auto whitespace-pre-wrap break-words border-none bg-transparent pl-4 pr-14 pt-0 pb-4 m-0 font-mono outline-none select-text appearance-none"
                     style={textStyle}
-                    value={node.metadata?.content || ""}
+                    value={content}
                     references={mentionReferences}
                     highlightLabels={false}
                     onChange={(value) => onContentChange(node.id, value)}
@@ -518,13 +549,15 @@ function TextContent({ node, theme, isEditingContent, textareaRef, mentionRefere
                     onPointerDown={(event) => event.stopPropagation()}
                     onWheel={(event) => event.stopPropagation()}
                 />
+            ) : markdownPreview && content.trim() ? (
+                <CanvasMarkdownPreview source={content} fontSize={fontSize} />
             ) : (
                 <div
                     className="thin-scrollbar block h-full w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent pl-4 pr-14 pt-0 pb-4 font-mono"
                     style={textStyle}
                     onWheel={(event) => event.stopPropagation()}
                 >
-                    {node.metadata?.content || <span style={{ color: theme.node.placeholder }}>双击编辑文字</span>}
+                    {content || <span style={{ color: theme.node.placeholder }}>双击编辑文字</span>}
                 </div>
             )}
         </div>

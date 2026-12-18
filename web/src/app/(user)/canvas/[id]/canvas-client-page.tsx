@@ -1753,6 +1753,10 @@ function InfiniteCanvasPage() {
         setNodes((prev) => prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, content } } : node)));
     }, []);
 
+    const toggleNodeMarkdownPreview = useCallback((nodeId: string) => {
+        setNodes((prev) => prev.map((node) => (node.id === nodeId && node.type === CanvasNodeType.Text ? { ...node, metadata: { ...node.metadata, markdownPreview: node.metadata?.markdownPreview !== true } } : node)));
+    }, []);
+
     const toggleBatchExpanded = useCallback((nodeId: string) => {
         const isExpanded = Boolean(nodesRef.current.find((node) => node.id === nodeId)?.metadata?.imageBatchExpanded);
         if (isExpanded) {
@@ -3296,6 +3300,7 @@ function InfiniteCanvasPage() {
                             onResize={handleNodeResize}
                             onResizeStateChange={handleNodeResizeStateChange}
                             onContentChange={handleNodeContentChange}
+                            onToggleMarkdownPreview={toggleNodeMarkdownPreview}
                             onTitleChange={handleNodeTitleChange}
                             onToggleBatch={toggleBatchExpanded}
                             onSetBatchPrimary={setBatchPrimary}
