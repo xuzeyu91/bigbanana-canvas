@@ -219,8 +219,8 @@ async function createMuseOmniTask(config: AiConfig, model: string, prompt: strin
     const referenceError = museOmniReferenceError(model, config.videoMode, { image: references.length, video: videoReferences.length, audio: audioReferences.length });
     if (referenceError) throw new Error(referenceError);
     const capabilities = resolveVideoModelCapabilities(model);
-    const seconds = Number(config.videoSeconds);
-    if (!Number.isInteger(seconds) || !capabilities.supportedDurations.includes(seconds)) throw new Error(`当前视频模型时长必须为 ${capabilities.supportedDurations[0]}-${capabilities.supportedDurations.at(-1)} 秒的整数`);
+    const duration = Number(config.videoSeconds);
+    if (!Number.isInteger(duration) || !capabilities.supportedDurations.includes(duration)) throw new Error(`当前视频模型时长必须为 ${capabilities.supportedDurations[0]}-${capabilities.supportedDurations.at(-1)} 秒的整数`);
     const text = prompt.trim();
     if (!text) throw new Error("请输入视频提示词");
     const images = await Promise.all(references.map(async (reference) => {
@@ -255,8 +255,8 @@ async function createMuseOmniTask(config: AiConfig, model: string, prompt: strin
     const payload = {
         model: modelOptionName(model),
         prompt: annotatePrompt ? `参考素材编号：\n${labels.join("\n")}\n\n${text}` : text,
-        // new-api requires string seconds; the video adapter converts it to integer duration.
-        seconds: String(seconds),
+        // The video gateway (gemini_image_size_zicc) prefers integer duration for Muse/Kling/Omni; seconds is only OpenAI-style compatibility.
+        duration,
         resolution: isKling ? "1080p" : "720p",
         aspect_ratio: normalizeVideoAspectRatio(config.size, model),
         ...assets,

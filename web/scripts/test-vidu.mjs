@@ -576,7 +576,7 @@ try {
                     prompt: images.length
                         ? `参考素材编号：\n${images.map((item, index) => `图片${index + 1}：${item.name}`).join("\n")}\n\n风筝升起`
                         : "风筝升起",
-                    seconds: String(seconds), resolution: "720p", aspect_ratio: ratio,
+                    duration: seconds, resolution: "720p", aspect_ratio: ratio,
                     ...(images.length ? { reference_images: images.map((item) => item.dataUrl) } : {}),
                 };
                 assert.deepEqual(JSON.parse(request.data), expected);
@@ -596,7 +596,7 @@ try {
                 assert.equal(request.url, "/api/new-api/gateway/v1/videos");
                 assert.match(request.headers.get("Content-Type"), /application\/json/);
                 const expected = {
-                    model: "kling-4.5", prompt: "风筝升起", seconds: String(seconds),
+                    model: "kling-4.5", prompt: "风筝升起", duration: seconds,
                     resolution: "1080p", aspect_ratio: ratio,
                     ...(images.length ? { image_url: images[0].dataUrl } : {}),
                 };
@@ -621,10 +621,10 @@ try {
                 axios.defaults.adapter = async (request) => {
                     const body = JSON.parse(request.data);
                     assert.equal(body.model, omniModel);
-                    assert.equal(body.seconds, String(seconds));
+                    assert.equal(body.duration, seconds);
                     assert.equal(body.resolution, "720p");
                     assert.equal(body.aspect_ratio, ratio);
-                    for (const key of ["size", "image_size", "duration", "input_reference", "image", "audio", "generate_audio", "watermark"]) assert.equal(Object.hasOwn(body, key), false);
+                    for (const key of ["size", "image_size", "seconds", "input_reference", "image", "audio", "generate_audio", "watermark"]) assert.equal(Object.hasOwn(body, key), false);
                     if (mode === "references") {
                         assert.deepEqual(body.image_references, images.map((item) => item.dataUrl));
                         assert.deepEqual(body.video_references, videos.map((item) => item.url));
@@ -873,7 +873,7 @@ try {
                 { model: omniModel, first_frame: image(1).dataUrl, last_frame: image(2).dataUrl },
                 { model: omniModel, image_references: [image(1).dataUrl, image(2).dataUrl], video_references: [videoReference(1).url] },
             ]) {
-                const body = { prompt: "风筝", seconds: "5", aspect_ratio: "16:9", ...assets };
+                const body = { prompt: "风筝", duration: 5, aspect_ratio: "16:9", ...assets };
                 globalThis.fetch = async (url, init) => {
                     assert.equal(url, "https://api.antsk.cn/v1/videos");
                     assert.equal(init.headers.get("Authorization"), "Bearer offline-test-credential");
