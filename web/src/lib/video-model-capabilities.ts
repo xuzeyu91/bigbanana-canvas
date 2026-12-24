@@ -83,14 +83,22 @@ const VIDU_Q2_CAPABILITIES: VideoModelCapabilities = {
     supportedDurations: [5, 10],
 };
 
-const MUSE_CAPABILITIES: VideoModelCapabilities = {
+const MUSE_VIDEO_2_CAPABILITIES: VideoModelCapabilities = {
     defaultAspectRatio: "16:9",
-    supportedAspectRatios: ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"],
+    supportedAspectRatios: ["16:9", "9:16"],
     defaultDuration: 5,
-    supportedDurations: Array.from({ length: 60 }, (_, index) => index + 1),
+    supportedDurations: Array.from({ length: 26 }, (_, index) => index + 5),
+    referenceImageLimit: 10,
+    description: "支持文生视频；5-30 秒，默认 720p。图片仅通过 reference_images 数组传入，最多 10 张参考图，不支持首帧/尾帧单帧字段。",
+};
+
+const KLING_4_5_CAPABILITIES: VideoModelCapabilities = {
+    defaultAspectRatio: "16:9",
+    supportedAspectRatios: ["16:9", "9:16", "1:1", "4:3", "3:4", "auto"],
+    defaultDuration: 5,
+    supportedDurations: Array.from({ length: 43 }, (_, index) => index + 3),
     referenceImageLimit: 1,
-    requiresReferenceImage: true,
-    description: "仅支持单张首帧生成；时长为 1-60 秒的期望值，实际时长与分辨率由模型决定。",
+    description: "支持文生视频或单张首帧（image_url）；3-45 秒，默认 1080p。最多 1 张图片，不支持多参考图、参考视频或参考音频。",
 };
 
 const OMNI_CAPABILITIES: VideoModelCapabilities = {
@@ -104,7 +112,8 @@ const OMNI_CAPABILITIES: VideoModelCapabilities = {
 
 export function resolveVideoModelCapabilities(model: string): VideoModelCapabilities {
     const name = modelOptionName(model).trim().toLowerCase();
-    if (isMuseVideoModel(name)) return withVideoPrice(MUSE_CAPABILITIES, name);
+    if (isMuseVideoModel(name)) return withVideoPrice(MUSE_VIDEO_2_CAPABILITIES, name);
+    if (isKling45VideoModel(name)) return withVideoPrice(KLING_4_5_CAPABILITIES, name);
     if (isOmniVideoModel(name)) return withVideoPrice(OMNI_CAPABILITIES, name);
     if (isViduQ4VideoModel(name)) return withVideoPrice(VIDU_Q4_CAPABILITIES, name);
     if (name.includes("viduq3") || name.includes("vidu-q3")) return withVideoPrice(VIDU_Q3_CAPABILITIES, name);
@@ -121,17 +130,29 @@ function withVideoPrice(capabilities: VideoModelCapabilities, modelName: string)
 }
 
 export function isMuseVideoModel(model: string) {
-    return modelOptionName(model).trim().toLowerCase() === "muse-video";
+    return modelOptionName(model).trim().toLowerCase() === "muse-video-2";
+}
+
+export function isKling45VideoModel(model: string) {
+    return modelOptionName(model).trim().toLowerCase() === "kling-4.5";
 }
 
 export function isOmniVideoModel(model: string) {
     return modelOptionName(model).trim().toLowerCase() === "gemini-omni-1.2-flash";
 }
 
+export function isMuseOmniVideoModel(model: string) {
+    return isMuseVideoModel(model) || isKling45VideoModel(model) || isOmniVideoModel(model);
+}
+
 export function museOmniReferenceError(model: string, mode: string, count: { image: number; video: number; audio: number }) {
     if (isMuseVideoModel(model)) {
-        if (count.video || count.audio) return "Muse 仅支持单张首帧，不支持参考视频或参考音频。";
-        return count.image === 1 ? "" : "Muse 单帧生成需要且只能使用 1 张图片。";
+        if (count.video || count.audio) return "Muse Video 2 不支持参考视频或参考音频，请只保留参考图片。";
+        return count.image > 10 ? "Muse Video 2 最多支持 10 张参考图。" : "";
+    }
+    if (isKling45VideoModel(model)) {
+        if (count.video || count.audio) return "Kling 4.5 不支持参考视频或参考音频，请移除参考素材。";
+        return count.image > 1 ? "Kling 4.5 仅支持单张首帧，最多使用 1 张图片。" : "";
     }
     if (!isOmniVideoModel(model)) return "";
     if (count.audio) return "Gemini Omni 不支持参考音频，请移除参考音频。";

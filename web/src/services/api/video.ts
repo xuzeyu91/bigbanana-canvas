@@ -4,7 +4,7 @@ import { dataUrlToFile, getDataUrlByteSize } from "@/lib/image-utils";
 import { getMediaBlob, uploadMediaFile, type UploadedFile } from "@/services/file-storage";
 import { imageToDataUrl } from "@/services/image-storage";
 import { boolConfig, buildSeedancePromptText, isArkPlanBaseUrl, seedanceVideoReferenceError, SEEDANCE_REFERENCE_LIMITS } from "@/lib/seedance-video";
-import { isMuseVideoModel, isOmniVideoModel, isViduGatewayModel, isViduQ4VideoModel, museOmniReferenceError, normalizeVideoAspectRatio, normalizeVideoDuration, resolveVideoModelCapabilities, viduReferenceImageError } from "@/lib/video-model-capabilities";
+import { isKling45VideoModel, isMuseOmniVideoModel, isMuseVideoModel, isViduGatewayModel, isViduQ4VideoModel, museOmniReferenceError, normalizeVideoAspectRatio, normalizeVideoDuration, resolveVideoModelCapabilities, viduReferenceImageError } from "@/lib/video-model-capabilities";
 import { buildApiUrl, decodeChannelModel, encodeChannelModel, modelOptionName, proxyAntskUrl, resolveModelChannel, resolveModelRequestConfig, type AiConfig } from "@/stores/use-config-store";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
@@ -85,7 +85,7 @@ export async function requestVideoGeneration(config: AiConfig, prompt: string, r
 
 export async function resumeVideoGenerationTask(config: AiConfig, task: VideoGenerationTask, options?: RequestOptions): Promise<VideoGenerationResult> {
     assertVideoTaskChannel(config, task);
-    const isMuseOmni = isMuseVideoModel(task.model) || isOmniVideoModel(task.model);
+    const isMuseOmni = isMuseOmniVideoModel(task.model);
     const delayMs = task.provider === "seedance" || isMuseOmni ? 5000 : 2500;
     const maxAttempts = isMuseOmni ? 240 : task.provider === "openai" && isViduGatewayModel(task.model) ? 720 : 120;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -115,7 +115,7 @@ export async function createVideoGenerationTask(config: AiConfig, prompt: string
     if (!channel || !channel.models.includes(channelModel?.model || selectedModel)) throw new Error("视频模型所属渠道不存在，请重新选择模型渠道");
     const taskModel = encodeChannelModel(channel.id, channelModel?.model || selectedModel);
     const normalizedModel = normalizeVideoModelId(selectedModel);
-    if (isMuseVideoModel(normalizedModel) || isOmniVideoModel(normalizedModel)) {
+    if (isMuseOmniVideoModel(normalizedModel)) {
         return createMuseOmniTask(requestConfig, taskModel, prompt, references, videoReferences, audioReferences, options);
     }
     if (isViduGatewayModel(normalizedModel)) {
@@ -235,21 +235,29 @@ async function createMuseOmniTask(config: AiConfig, model: string, prompt: strin
         return url;
     }));
     const isMuse = isMuseVideoModel(model);
+    const isKling = isKling45VideoModel(model);
     const assets = isMuse
-        ? { image: images[0] }
-        : config.videoMode === "references"
-          ? { image_references: images, video_references: videos }
-          : { first_frame: images[0], ...(config.videoMode === "first_last_frame" ? { last_frame: images[1] } : {}) };
+        ? images.length
+            ? { reference_images: images }
+            : {}
+        : isKling
+          ? images[0]
+              ? { image_url: images[0] }
+              : {}
+          : config.videoMode === "references"
+            ? { image_references: images, video_references: videos }
+            : { first_frame: images[0], ...(config.videoMode === "first_last_frame" ? { last_frame: images[1] } : {}) };
     const labels = [
         ...references.map((image, index) => `图片${index + 1}：${image.name}`),
         ...videoReferences.map((video, index) => `视频${index + 1}：${video.name}`),
     ];
+    const annotatePrompt = isMuse ? images.length > 0 : !isKling && config.videoMode === "references";
     const payload = {
         model: modelOptionName(model),
-        prompt: !isMuse && config.videoMode === "references" ? `参考素材编号：\n${labels.join("\n")}\n\n${text}` : text,
+        prompt: annotatePrompt ? `参考素材编号：\n${labels.join("\n")}\n\n${text}` : text,
         // new-api requires string seconds; the video adapter converts it to integer duration.
         seconds: String(seconds),
-        resolution: isMuse ? "auto" : "720p",
+        resolution: isKling ? "1080p" : "720p",
         aspect_ratio: normalizeVideoAspectRatio(config.size, model),
         ...assets,
     };
@@ -304,7 +312,7 @@ async function pollOpenAIVideoTask(config: AiConfig, task: VideoGenerationTask, 
         const taskId = encodeURIComponent(task.id);
         const video = unwrapVideoResponse((await axios.get<ApiVideoResponse>(aiApiUrl(config, `/videos/${taskId}`), { headers: aiHeaders(config), signal: options?.signal })).data);
         if (isVideoTaskCompleted(video.status || video.state)) {
-            if (isMuseVideoModel(task.model) || isOmniVideoModel(task.model)) {
+            if (isMuseOmniVideoModel(task.model)) {
                 const content = await axios.get<Blob>(aiApiUrl(config, `/videos/${taskId}/content`), { headers: { ...aiHeaders(config), Accept: "video/mp4" }, responseType: "blob", timeout: 600000, signal: options?.signal });
                 await assertVideoBlob(content.data);
                 if (!content.data.type.toLowerCase().startsWith("video/")) throw new Error("视频下载失败：接口没有返回视频文件");

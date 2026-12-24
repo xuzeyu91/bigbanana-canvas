@@ -323,9 +323,12 @@ test("镜头按记录中的渠道和模型分组，平均耗时只纳入有效�
 
 test("全画布和镜头只估算标价已知的成功任务，按秒或按次且不重复计入", () => {
     const bySecond = estimateListedVideoCost("viduq3-pro", 3);
-    const byRequest = estimateListedVideoCost("muse-video", 60);
+    const byRequest = estimateListedVideoCost("gemini-omni-1.2-flash", 60);
     assert.equal(bySecond, 2.625);
-    assert.equal(byRequest, 1);
+    assert.equal(byRequest, 3);
+    assert.equal(estimateListedVideoCost("muse-video-2", 5), 1.5);
+    assert.equal(estimateListedVideoCost("kling-4.5", 5), 3);
+    assert.equal(estimateListedVideoCost("muse-video", 60), undefined);
     assert.equal(estimateListedVideoCost("viduq3-custom", 3), undefined);
     assert.equal(estimateListedVideoCost("viduq4-preview", -1), undefined);
     const priced = attempt("priced", { mode: "video", estimatedCostUsd: bySecond });
@@ -338,7 +341,7 @@ test("全画布和镜头只估算标价已知的成功任务，按秒或按次�
     assert.equal(summary?.estimatedCostUsd, 2.625);
     assert.equal(summary?.pricedSuccesses, 1);
     const overall = summarizeCanvasGeneration([shot, extra]);
-    assert.equal(overall.estimatedCostUsd, 3.625);
+    assert.equal(overall.estimatedCostUsd, 5.625);
     assert.equal(overall.pricedSuccesses, 2);
     assert.equal(overall.counts.success, 3);
 });

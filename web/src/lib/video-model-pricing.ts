@@ -4,7 +4,8 @@ const prices: ReadonlyMap<string, VideoPrice> = new Map([
     ["viduq3-turbo", { usd: 0.4, unit: "second" }],
     ["viduq3-pro", { usd: 0.875, unit: "second" }],
     ["viduq4-preview", { usd: 0.875, unit: "second" }],
-    ["muse-video", { usd: 1, unit: "request" }],
+    ["muse-video-2", { usd: 0.3, unit: "second" }],
+    ["kling-4.5", { usd: 0.6, unit: "second" }],
     ["gemini-omni-1.2-flash", { usd: 3, unit: "request" }],
 ]);
 

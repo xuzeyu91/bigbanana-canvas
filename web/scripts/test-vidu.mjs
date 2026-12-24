@@ -500,22 +500,23 @@ try {
         assert.equal(defaultConfig.videoModel, selectedModel("sora-2"));
         const channels = [
             configApi.createModelChannel({ id: "z-channel", models: ["gpt-10", "gpt-2", "gemini-omni-1.2-flash"] }),
-            configApi.createModelChannel({ id: "a-channel", models: ["viduq4-preview", "muse-video"] }),
+            configApi.createModelChannel({ id: "a-channel", models: ["viduq4-preview", "muse-video-2"] }),
         ];
         const options = configApi.modelOptionsFromChannels(channels);
-        assert.deepEqual(options.map(configApi.modelOptionName), ["gemini-omni-1.2-flash", "gpt-2", "gpt-10", "muse-video", "viduq4-preview"]);
+        assert.deepEqual(options.map(configApi.modelOptionName), ["gemini-omni-1.2-flash", "gpt-2", "gpt-10", "muse-video-2", "viduq4-preview"]);
         const input = [...options].reverse();
         const cfg = { ...defaultConfig, models: input, videoModels: input };
         assert.deepEqual(configApi.selectableModelsByCapability(cfg), sorted(input));
-        assert.deepEqual(configApi.selectableModelsByCapability(cfg, "video").map(configApi.modelOptionName), ["gemini-omni-1.2-flash", "muse-video", "viduq4-preview"]);
+        assert.deepEqual(configApi.selectableModelsByCapability(cfg, "video").map(configApi.modelOptionName), ["gemini-omni-1.2-flash", "muse-video-2", "viduq4-preview"]);
         assert.deepEqual(input, [...options].reverse());
         const currentFirst = [selectedModel("sora-2"), ...defaultConfig.videoModels.filter((model) => model !== selectedModel("sora-2"))];
         assert.deepEqual(configApi.filterModelsByCapability(currentFirst, "video"), defaultConfig.videoModels);
     });
 
-    await test("Muse and Omni are video models with per-request prices and documented limits", () => {
+    await test("Muse Video 2, Kling 4.5 and Omni are video models with listed prices and documented limits", () => {
         for (const [model, min, max, limit, price] of [
-            ["muse-video", 1, 60, 1, "1$/次"],
+            ["muse-video-2", 5, 30, 10, "0.3$/秒"],
+            ["kling-4.5", 3, 45, 1, "0.6$/秒"],
             [omniModel, 3, 15, 10, "3$/次"],
         ]) {
             for (const name of [model, selectedModel(model), model.toUpperCase()]) {
@@ -535,29 +536,75 @@ try {
             geminiChannel.channels[0].apiFormat = "gemini";
             assert.equal(configApi.resolveModelRequestConfig(geminiChannel, selectedModel(model)).apiFormat, "openai");
         }
+        assert.equal(capabilities.isMuseVideoModel("muse-video"), false);
+        assert.equal(capabilities.isMuseOmniVideoModel("muse-video"), false);
+        assert.equal(configApi.normalizeModelOptionValue(selectedModel("muse-video"), defaultConfig.channels), "");
+        assert.deepEqual(configApi.filterModelsByCapability([selectedModel("muse-video")], "video"), []);
+        const legacyPersisted = structuredClone(defaultConfig);
+        legacyPersisted.channels[0].models.push("muse-video");
+        legacyPersisted.models.push(selectedModel("muse-video"));
+        legacyPersisted.videoModels.push(selectedModel("muse-video"));
+        legacyPersisted.videoModel = selectedModel("muse-video");
+        const migrated = configApi.useConfigStore.persist.getOptions().merge({ config: legacyPersisted }, configApi.useConfigStore.getState()).config;
+        assert.ok(!migrated.models.includes(selectedModel("muse-video")));
+        assert.ok(!migrated.videoModels.includes(selectedModel("muse-video")));
+        assert.ok(!migrated.channels[0].models.includes("muse-video"));
+        assert.equal(migrated.videoModel, selectedModel("sora-2"));
+        assert.ok(migrated.videoModels.includes(selectedModel("muse-video-2")));
+        assert.ok(migrated.videoModels.includes(selectedModel("kling-4.5")));
         assert.equal(configApi.resolveModelRequestConfig(config("gemini-3-pro-image-preview"), selectedModel("gemini-3-pro-image-preview")).apiFormat, "gemini");
         assert.deepEqual(capabilities.resolveVideoModelCapabilities(omniModel).supportedAspectRatios, ["16:9", "9:16", "auto"]);
-        assert.deepEqual(capabilities.resolveVideoModelCapabilities("muse-video").supportedAspectRatios, ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"]);
+        assert.deepEqual(capabilities.resolveVideoModelCapabilities("muse-video-2").supportedAspectRatios, ["16:9", "9:16"]);
+        assert.deepEqual(capabilities.resolveVideoModelCapabilities("kling-4.5").supportedAspectRatios, ["16:9", "9:16", "1:1", "4:3", "3:4", "auto"]);
         assert.equal(capabilities.normalizeVideoAspectRatio("auto", omniModel), "auto");
         assert.equal(capabilities.normalizeVideoAspectRatio("1920x1080", omniModel), "16:9");
         assert.equal(capabilities.normalizeVideoAspectRatio("1080x1920", omniModel), "9:16");
+        assert.equal(capabilities.normalizeVideoAspectRatio("auto", "muse-video-2"), "16:9");
+        assert.equal(capabilities.normalizeVideoAspectRatio("auto", "kling-4.5"), "auto");
     });
 
-    await test("Muse single-frame JSON preserves every duration and ratio without fixed resolution", async () => {
-        const ratios = capabilities.resolveVideoModelCapabilities("muse-video").supportedAspectRatios;
-        for (let seconds = 1; seconds <= 60; seconds++) {
-            const ratio = ratios[(seconds - 1) % ratios.length];
+    await test("Muse Video 2 JSON sends reference_images for every 5-30 second duration and ratio", async () => {
+        const ratios = capabilities.resolveVideoModelCapabilities("muse-video-2").supportedAspectRatios;
+        for (let seconds = 5; seconds <= 30; seconds++) {
+            const ratio = ratios[(seconds - 5) % ratios.length];
+            const images = seconds % 5 === 0 ? [] : [image(1), image(2)];
             axios.defaults.adapter = async (request) => {
                 assert.equal(request.url, "/api/new-api/gateway/v1/videos");
                 assert.match(request.headers.get("Content-Type"), /application\/json/);
-                assert.deepEqual(JSON.parse(request.data), {
-                    model: "muse-video", prompt: "风筝升起", seconds: String(seconds),
-                    resolution: "auto", aspect_ratio: ratio, image: image(1).dataUrl,
-                });
+                const expected = {
+                    model: "muse-video-2",
+                    prompt: images.length
+                        ? `参考素材编号：\n${images.map((item, index) => `图片${index + 1}：${item.name}`).join("\n")}\n\n风筝升起`
+                        : "风筝升起",
+                    seconds: String(seconds), resolution: "720p", aspect_ratio: ratio,
+                    ...(images.length ? { reference_images: images.map((item) => item.dataUrl) } : {}),
+                };
+                assert.deepEqual(JSON.parse(request.data), expected);
                 return result(request, { request_id: "task_muse" });
             };
-            const task = await api.createVideoGenerationTask(museOmniConfig("muse-video", { videoSeconds: String(seconds), size: ratio }), " 风筝升起 ", [image(1)]);
-            assert.deepEqual(task, { id: "task_muse", provider: "openai", model: selectedModel("muse-video") });
+            const task = await api.createVideoGenerationTask(museOmniConfig("muse-video-2", { videoSeconds: String(seconds), size: ratio }), " 风筝升起 ", images);
+            assert.deepEqual(task, { id: "task_muse", provider: "openai", model: selectedModel("muse-video-2") });
+        }
+    });
+
+    await test("Kling 4.5 JSON sends a single image_url frame for every 3-45 second duration and ratio", async () => {
+        const ratios = capabilities.resolveVideoModelCapabilities("kling-4.5").supportedAspectRatios;
+        for (let seconds = 3; seconds <= 45; seconds++) {
+            const ratio = ratios[(seconds - 3) % ratios.length];
+            const images = seconds % 3 === 0 ? [] : [image(1)];
+            axios.defaults.adapter = async (request) => {
+                assert.equal(request.url, "/api/new-api/gateway/v1/videos");
+                assert.match(request.headers.get("Content-Type"), /application\/json/);
+                const expected = {
+                    model: "kling-4.5", prompt: "风筝升起", seconds: String(seconds),
+                    resolution: "1080p", aspect_ratio: ratio,
+                    ...(images.length ? { image_url: images[0].dataUrl } : {}),
+                };
+                assert.deepEqual(JSON.parse(request.data), expected);
+                return result(request, { request_id: "task_kling" });
+            };
+            const task = await api.createVideoGenerationTask(museOmniConfig("kling-4.5", { videoSeconds: String(seconds), size: ratio }), " 风筝升起 ", images);
+            assert.deepEqual(task, { id: "task_kling", provider: "openai", model: selectedModel("kling-4.5") });
         }
     });
 
@@ -600,11 +647,13 @@ try {
         }
     });
 
-    await test("Muse and Omni reject unsupported or missing assets identically in preflight and API", async () => {
+    await test("Muse Video 2, Kling 4.5 and Omni reject unsupported or missing assets identically in preflight and API", async () => {
         const source = { id: "video", type: CanvasNodeType.Video, title: "视频", position: { x: 0, y: 0 } };
         for (const [model, mode, images, videos, audios] of [
-            ["muse-video", "first_frame", 0, 0, 0], ["muse-video", "first_frame", 2, 0, 0],
-            ["muse-video", "first_frame", 1, 1, 0], ["muse-video", "first_frame", 1, 0, 1],
+            ["muse-video-2", "first_frame", 11, 0, 0],
+            ["muse-video-2", "references", 1, 1, 0], ["muse-video-2", "first_frame", 1, 0, 1],
+            ["kling-4.5", "first_frame", 2, 0, 0],
+            ["kling-4.5", "first_frame", 1, 1, 0], ["kling-4.5", "first_frame", 1, 0, 1],
             [omniModel, "first_frame", 0, 0, 0], [omniModel, "first_frame", 2, 0, 0],
             [omniModel, "first_last_frame", 1, 0, 0], [omniModel, "first_last_frame", 3, 0, 0],
             [omniModel, "first_frame", 1, 1, 0], [omniModel, "first_last_frame", 2, 1, 0],
@@ -628,6 +677,13 @@ try {
                 Array.from({ length: audios }, () => ({ id: "audio" })),
             ), (error) => error.message === expected);
         }
+        for (const [model, images] of [["muse-video-2", 0], ["muse-video-2", 10], ["kling-4.5", 0], ["kling-4.5", 1]]) {
+            assert.equal(capabilities.museOmniReferenceError(selectedModel(model), "first_frame", { image: images, video: 0, audio: 0 }), "");
+            assert.equal(production.preflightCanvasGeneration({
+                node: source, nodes: [source], mode: "video", model: selectedModel(model), videoMode: "first_frame",
+                prompt: "风筝", inputCount: { text: 1, image: images, video: 0, audio: 0 },
+            }).canGenerate, true);
+        }
         const saved = JSON.parse(JSON.stringify({ ...source, metadata: { videoMode: "references" } }));
         assert.equal(production.preflightCanvasGeneration({
             node: saved, nodes: [saved], mode: "video", prompt: "风筝", model: selectedModel(omniModel),
@@ -635,8 +691,12 @@ try {
         }).canGenerate, true);
     });
 
-    await test("Muse and Omni reject out-of-range/fractional duration and empty prompts before I/O", async () => {
-        for (const [model, invalid] of [["muse-video", ["0", "61", "1.5", "", "abc"]], [omniModel, ["2", "16", "3.5", "", "abc"]]]) {
+    await test("Muse Video 2, Kling 4.5 and Omni reject out-of-range/fractional duration and empty prompts before I/O", async () => {
+        for (const [model, invalid] of [
+            ["muse-video-2", ["0", "4", "31", "1.5", "", "abc"]],
+            ["kling-4.5", ["0", "2", "46", "3.5", "", "abc"]],
+            [omniModel, ["2", "16", "3.5", "", "abc"]],
+        ]) {
             for (const seconds of invalid) await assert.rejects(() => api.createVideoGenerationTask(museOmniConfig(model, { videoSeconds: seconds }), "风筝", [image(1)]), /秒的整数/);
             await assert.rejects(() => api.createVideoGenerationTask(museOmniConfig(model), "  ", [image(1)]), /请输入视频提示词/);
         }
@@ -647,7 +707,7 @@ try {
         const cfg = museOmniConfig(omniModel, { videoMode: "references" });
         await api.createVideoGenerationTask(cfg, "风筝", [], [{ ...videoReference(1), url: "https://example.com/reference.mp4" }]);
         await assert.rejects(() => api.createVideoGenerationTask(cfg, "风筝", [], [{ ...videoReference(1), url: "asset://unsupported" }]), /不支持 asset/);
-        await assert.rejects(() => api.createVideoGenerationTask(museOmniConfig("muse-video"), "风筝", [{ ...image(1), dataUrl: "data:text/plain;base64,eA==" }]), /读取失败/);
+        await assert.rejects(() => api.createVideoGenerationTask(museOmniConfig("muse-video-2"), "风筝", [{ ...image(1), dataUrl: "data:text/plain;base64,eA==" }]), /读取失败/);
         for (const kind of ["image", "video"]) {
             for (const bytes of [20 * 1024 * 1024, 20 * 1024 * 1024 + 1]) {
                 const url = `data:${kind}/${kind === "image" ? "png" : "mp4"};base64,${Buffer.alloc(bytes).toString("base64")}`;
@@ -683,19 +743,21 @@ try {
         }
     });
 
-    await test("Muse/Omni creation handles all task IDs and surfaces malformed or failed responses", async () => {
-        for (const data of [{}, { id: 42 }, { request_id: "  " }, { status: "failed", error: { message: "upstream rejected" } }]) {
-            axios.defaults.adapter = async (request) => result(request, data);
-            await assert.rejects(() => api.createVideoGenerationTask(museOmniConfig("muse-video"), "风筝", [image(1)]), /任务 ID|upstream rejected/);
-        }
-        for (const key of ["id", "request_id", "task_id"]) {
-            axios.defaults.adapter = async (request) => result(request, { [key]: " task_native " });
-            assert.equal((await api.createVideoGenerationTask(museOmniConfig("muse-video"), "风筝", [image(1)])).id, "task_native");
+    await test("Muse Video 2, Kling 4.5 and Omni creation handles all task IDs and surfaces malformed or failed responses", async () => {
+        for (const model of ["muse-video-2", "kling-4.5"]) {
+            for (const data of [{}, { id: 42 }, { request_id: "  " }, { status: "failed", error: { message: "upstream rejected" } }]) {
+                axios.defaults.adapter = async (request) => result(request, data);
+                await assert.rejects(() => api.createVideoGenerationTask(museOmniConfig(model), "风筝", [image(1)]), /任务 ID|upstream rejected/);
+            }
+            for (const key of ["id", "request_id", "task_id"]) {
+                axios.defaults.adapter = async (request) => result(request, { [key]: " task_native " });
+                assert.equal((await api.createVideoGenerationTask(museOmniConfig(model), "风筝", [image(1)])).id, "task_native");
+            }
         }
     });
 
-    await test("Muse/Omni completed tasks always download authenticated gateway content, never returned URLs", async () => {
-        for (const model of ["muse-video", omniModel]) {
+    await test("Muse Video 2, Kling 4.5 and Omni completed tasks always download authenticated gateway content, never returned URLs", async () => {
+        for (const model of ["muse-video-2", "kling-4.5", omniModel]) {
             const task = { id: "task/encoded?", provider: "openai", model: selectedModel(model) };
             for (const status of ["done", "completed", "succeeded", "success"]) {
                 const urls = [];
@@ -733,8 +795,8 @@ try {
         }
     });
 
-    await test("Muse/Omni polling uses a twenty-minute window and resumes IDs without paid creation", async () => {
-        for (const model of ["muse-video", omniModel]) {
+    await test("Muse Video 2, Kling 4.5 and Omni polling uses a twenty-minute window and resumes IDs without paid creation", async () => {
+        for (const model of ["muse-video-2", "kling-4.5", omniModel]) {
             let polls = 0;
             axios.defaults.adapter = async (request) => {
                 assert.equal(request.method, "get");
@@ -756,18 +818,28 @@ try {
         }
     });
 
-    await test("Muse/Omni settings display per-request prices, modes and compact duration selection", async () => {
+    await test("Muse Video 2, Kling 4.5 and Omni settings display listed prices and duration selection", async () => {
         const { createElement } = await import("react");
         const { renderToStaticMarkup } = await import("react-dom/server");
         const { VideoSettingsPanel } = await import("@/components/video-settings-panel");
         const { canvasThemes } = await import("@/lib/canvas-theme");
         for (const theme of Object.values(canvasThemes)) {
-            const muse = renderToStaticMarkup(createElement(VideoSettingsPanel, { config: museOmniConfig("muse-video"), theme, onConfigChange() {} }));
-            assert.match(muse, /1\$\/次/);
-            assert.match(muse, /按次计费/);
-            assert.doesNotMatch(muse, /按秒计费/);
+            const muse = renderToStaticMarkup(createElement(VideoSettingsPanel, { config: museOmniConfig("muse-video-2"), theme, onConfigChange() {} }));
+            assert.match(muse, /0\.3\$\/秒/);
+            assert.match(muse, /按秒计费/);
+            assert.doesNotMatch(muse, /按次计费/);
             assert.match(muse, /视频期望时长/);
-            assert.match(muse, /1-60/);
+            assert.match(muse, /5-30 秒/);
+            assert.doesNotMatch(muse, /1-60/);
+            assert.doesNotMatch(muse, /生成模式/);
+            const kling = renderToStaticMarkup(createElement(VideoSettingsPanel, { config: museOmniConfig("kling-4.5"), theme, onConfigChange() {} }));
+            assert.match(kling, /0\.6\$\/秒/);
+            assert.match(kling, /按秒计费/);
+            assert.doesNotMatch(kling, /按次计费/);
+            assert.match(kling, /视频期望时长/);
+            assert.match(kling, /3-45 秒/);
+            assert.doesNotMatch(kling, /生成模式/);
+            for (const text of ["1:1", "4:3", "3:4", "自适应"]) assert.ok(kling.includes(text));
             const omni = renderToStaticMarkup(createElement(VideoSettingsPanel, { config: museOmniConfig(omniModel, { videoMode: "references" }), theme, onConfigChange() {} }));
             assert.match(omni, /3\$\/次/);
             assert.match(omni, /按次计费/);
@@ -795,7 +867,8 @@ try {
         const original = globalThis.fetch;
         try {
             for (const assets of [
-                { model: "muse-video", resolution: "auto", image: image(1).dataUrl },
+                { model: "muse-video-2", resolution: "720p", reference_images: [image(1).dataUrl, image(2).dataUrl] },
+                { model: "kling-4.5", resolution: "1080p", image_url: image(1).dataUrl },
                 { model: omniModel, first_frame: image(1).dataUrl },
                 { model: omniModel, first_frame: image(1).dataUrl, last_frame: image(2).dataUrl },
                 { model: omniModel, image_references: [image(1).dataUrl, image(2).dataUrl], video_references: [videoReference(1).url] },
